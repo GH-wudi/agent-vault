@@ -1,0 +1,1332 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agent Vault — Session Viewer</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0d1117;
+      --bg-elevated: #161b22;
+      --bg-card: #1c222b;
+      --bg-hover: #222936;
+      --border: #30363d;
+      --border-soft: #262c36;
+      --text: #e6edf3;
+      --text-muted: #8b949e;
+      --text-dim: #6e7681;
+      --accent: #58a6ff;
+      --accent-soft: rgba(88, 166, 255, 0.14);
+      --user-bg: rgba(88, 166, 255, 0.08);
+      --user-border: rgba(88, 166, 255, 0.35);
+      --assistant-bg: #161b22;
+      --success: #3fb950;
+      --warning: #d29922;
+      --danger: #f85149;
+      --radius: 10px;
+      --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+    }
+
+    .app {
+      display: grid;
+      grid-template-rows: 58px 1fr;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 0 18px;
+      background: var(--bg-elevated);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, #2563eb, #06b6d4);
+      display: grid;
+      place-items: center;
+      font-weight: 700;
+      font-size: 13px;
+      color: #fff;
+      flex-shrink: 0;
+    }
+
+    .brand-title {
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: -0.01em;
+    }
+
+    .vault-pill {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 3px 10px;
+      max-width: 360px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    button, select, input {
+      font: inherit;
+      color: inherit;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+      white-space: nowrap;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: var(--bg-hover);
+      border-color: #484f58;
+    }
+
+    .btn:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: #1f6feb;
+      border-color: #388bfd;
+      color: #fff;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: #2f7ff5;
+      border-color: #58a6ff;
+    }
+
+    .workspace {
+      display: grid;
+      grid-template-columns: 350px 1fr;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    .sidebar {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      background: var(--bg-elevated);
+      border-right: 1px solid var(--border);
+    }
+
+    .filters {
+      padding: 12px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .search-box {
+      width: 100%;
+      padding: 8px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      outline: none;
+    }
+
+    .search-box:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--accent-soft);
+    }
+
+    .filter-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    .filter-select {
+      width: 100%;
+      padding: 6px 8px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 12px;
+      outline: none;
+    }
+
+    .filter-select:focus {
+      border-color: var(--accent);
+    }
+
+    .list-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      color: var(--text-muted);
+      padding: 0 2px;
+    }
+
+    .session-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .session-item {
+      text-align: left;
+      width: 100%;
+      padding: 10px 11px;
+      border-radius: 9px;
+      border: 1px solid transparent;
+      background: transparent;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+
+    .session-item:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-soft);
+    }
+
+    .session-item.active {
+      background: var(--accent-soft);
+      border-color: var(--user-border);
+    }
+
+    .session-item-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .session-item-title {
+      font-weight: 600;
+      font-size: 13px;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .session-item-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .session-snippet {
+      font-size: 12px;
+      color: var(--text-muted);
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+
+    .badge-agent-antigravity { color: #79c0ff; border-color: rgba(121, 192, 255, 0.35); background: rgba(121, 192, 255, 0.1); }
+    .badge-agent-dsh { color: #7ee787; border-color: rgba(126, 231, 135, 0.35); background: rgba(126, 231, 135, 0.1); }
+    .badge-agent-claude { color: #ffa657; border-color: rgba(255, 166, 87, 0.35); background: rgba(255, 166, 87, 0.1); }
+    .badge-agent-codex { color: #d2a8ff; border-color: rgba(210, 168, 255, 0.35); background: rgba(210, 168, 255, 0.1); }
+
+    .detail {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow: hidden;
+      background: var(--bg);
+    }
+
+    .detail-empty {
+      margin: auto;
+      text-align: center;
+      max-width: 420px;
+      padding: 32px;
+      color: var(--text-muted);
+    }
+
+    .detail-empty h2 {
+      margin: 0 0 8px;
+      color: var(--text);
+      font-size: 18px;
+    }
+
+    .detail-header {
+      padding: 16px 22px 12px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg-elevated);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .detail-title-row {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .detail-title {
+      margin: 0;
+      font-size: 18px;
+      line-height: 1.3;
+      font-weight: 700;
+    }
+
+    .detail-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .detail-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .mono-chip {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 2px 7px;
+      color: var(--text-muted);
+      max-width: 460px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .mode-tabs {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .tab-btn {
+      padding: 5px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+
+    .tab-btn.active {
+      background: var(--accent-soft);
+      border-color: var(--user-border);
+      color: var(--accent);
+    }
+
+    .detail-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 18px 22px 28px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .artifacts-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .section-label {
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+    }
+
+    details.artifact-item {
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--bg-elevated);
+      overflow: hidden;
+    }
+
+    details.artifact-item summary {
+      padding: 10px 14px;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 13px;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      user-select: none;
+    }
+
+    details.artifact-item summary::-webkit-details-marker {
+      display: none;
+    }
+
+    details.artifact-item summary::after {
+      content: "Expand";
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-muted);
+    }
+
+    details.artifact-item[open] summary::after {
+      content: "Collapse";
+    }
+
+    .artifact-content {
+      margin: 0;
+      padding: 12px 14px;
+      border-top: 1px solid var(--border);
+      background: var(--bg);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      overflow-x: auto;
+    }
+
+    .turns {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .turn-card {
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      padding: 13px 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .turn-card.user {
+      background: var(--user-bg);
+      border-color: var(--user-border);
+    }
+
+    .turn-card.assistant {
+      background: var(--assistant-bg);
+    }
+
+    .turn-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .turn-role-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .turn-role {
+      font-weight: 700;
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .turn-card.user .turn-role {
+      color: var(--accent);
+    }
+
+    .turn-card.assistant .turn-role {
+      color: var(--success);
+    }
+
+    .turn-ts {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-dim);
+    }
+
+    .tool-badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
+    .tool-badge {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 1px 7px;
+      border-radius: 6px;
+      background: rgba(210, 153, 34, 0.12);
+      border: 1px solid rgba(210, 153, 34, 0.35);
+      color: #e3b341;
+    }
+
+    .turn-body {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      word-break: break-word;
+    }
+
+    .turn-text-block {
+      margin: 0;
+      white-space: pre-wrap;
+    }
+
+    .code-inline {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      padding: 1px 5px;
+      border-radius: 5px;
+      background: rgba(110, 118, 129, 0.22);
+    }
+
+    .code-block-wrap {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      background: #090c10;
+    }
+
+    .code-block-lang {
+      padding: 4px 10px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
+      border-bottom: 1px solid var(--border-soft);
+      background: #12171f;
+    }
+
+    .code-block {
+      margin: 0;
+      padding: 10px 12px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.45;
+      overflow-x: auto;
+      white-space: pre;
+    }
+
+    .raw-view {
+      margin: 0;
+      padding: 14px 16px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: var(--bg-elevated);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .toast {
+      position: fixed;
+      right: 18px;
+      bottom: 18px;
+      max-width: 420px;
+      padding: 10px 14px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--bg-elevated);
+      color: var(--text);
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+      font-size: 13px;
+      z-index: 50;
+      display: none;
+    }
+
+    .toast.show {
+      display: block;
+    }
+
+    .toast.error {
+      border-color: rgba(248, 81, 73, 0.55);
+      color: #ffa198;
+    }
+
+    .toast.success {
+      border-color: rgba(63, 185, 80, 0.5);
+      color: #7ee787;
+    }
+
+    @media (max-width: 900px) {
+      .workspace {
+        grid-template-columns: 1fr;
+        grid-template-rows: 280px 1fr;
+      }
+      .sidebar {
+        border-right: none;
+        border-bottom: 1px solid var(--border);
+      }
+      .vault-pill {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">AV</div>
+        <div>
+          <div class="brand-title">Agent Vault</div>
+        </div>
+        <span class="vault-pill" id="vaultPathPill" title="Vault directory">Loading...</span>
+      </div>
+      <div class="topbar-actions">
+        <button class="btn" id="syncLocalBtn" type="button">Sync Local</button>
+        <button class="btn btn-primary" id="syncPullBtn" type="button">Pull &amp; Sync</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside class="sidebar">
+        <div class="filters">
+          <input
+            id="searchInput"
+            class="search-box"
+            type="search"
+            placeholder="Search sessions, projects, transcripts..."
+            autocomplete="off"
+          />
+          <div class="filter-row">
+            <select id="agentFilter" class="filter-select" aria-label="Filter by agent">
+              <option value="">All Agents</option>
+              <option value="antigravity">Antigravity</option>
+              <option value="dsh">DSH</option>
+              <option value="claude">Claude</option>
+              <option value="codex">Codex</option>
+            </select>
+            <select id="machineFilter" class="filter-select" aria-label="Filter by machine">
+              <option value="">All Machines</option>
+            </select>
+          </div>
+          <div class="list-meta">
+            <span id="sessionCountText">0 sessions</span>
+            <span id="statusText">Ready</span>
+          </div>
+        </div>
+        <div class="session-list" id="sessionList"></div>
+      </aside>
+
+      <main class="detail" id="detailPane">
+        <div class="detail-empty" id="detailEmpty">
+          <h2>Select a session</h2>
+          <p>Browse synced conversations from Antigravity, DSH, Claude Code, and Codex, or copy a Resume Pack to continue work on another PC or agent.</p>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    const state = {
+      sessions: [],
+      total: 0,
+      vaultDir: '',
+      knownMachines: new Set(),
+      knownAgents: new Set(['antigravity', 'dsh', 'claude', 'codex']),
+      selectedId: null,
+      viewMode: 'conversation',
+      activeSession: null,
+      cache: new Map(),
+      searchTimer: null,
+      toastTimer: null,
+    };
+
+    const el = {
+      vaultPathPill: document.getElementById('vaultPathPill'),
+      syncLocalBtn: document.getElementById('syncLocalBtn'),
+      syncPullBtn: document.getElementById('syncPullBtn'),
+      searchInput: document.getElementById('searchInput'),
+      agentFilter: document.getElementById('agentFilter'),
+      machineFilter: document.getElementById('machineFilter'),
+      sessionCountText: document.getElementById('sessionCountText'),
+      statusText: document.getElementById('statusText'),
+      sessionList: document.getElementById('sessionList'),
+      detailPane: document.getElementById('detailPane'),
+      toast: document.getElementById('toast'),
+    };
+
+    function showToast(message, kind = 'info') {
+      clearTimeout(state.toastTimer);
+      el.toast.textContent = message;
+      el.toast.className = `toast show ${kind}`;
+      state.toastTimer = setTimeout(() => {
+        el.toast.className = 'toast';
+      }, 3600);
+    }
+
+    function formatDate(iso) {
+      if (!iso) return 'Unknown time';
+      const date = new Date(iso);
+      if (Number.isNaN(date.getTime())) return String(iso);
+      return date.toLocaleString(undefined, {
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+    }
+
+    function shortProject(project) {
+      if (!project) return 'no-project';
+      const normalized = String(project).replace(/\\/g, '/').replace(/\/+$/, '');
+      const parts = normalized.split('/').filter(Boolean);
+      return parts.length > 0 ? parts[parts.length - 1] : normalized;
+    }
+
+    function agentBadgeClass(agent) {
+      const normalized = String(agent || '').toLowerCase();
+      if (['antigravity', 'dsh', 'claude', 'codex'].includes(normalized)) {
+        return `badge badge-agent-${normalized}`;
+      }
+      return 'badge';
+    }
+
+    function syncFilterOptions(sessions) {
+      for (const s of sessions) {
+        if (s.machine) state.knownMachines.add(s.machine);
+        if (s.agent) state.knownAgents.add(s.agent);
+      }
+
+      const currentMachine = el.machineFilter.value;
+      const machines = Array.from(state.knownMachines).sort();
+      el.machineFilter.replaceChildren();
+      const allMachineOpt = document.createElement('option');
+      allMachineOpt.value = '';
+      allMachineOpt.textContent = 'All Machines';
+      el.machineFilter.appendChild(allMachineOpt);
+      for (const m of machines) {
+        const opt = document.createElement('option');
+        opt.value = m;
+        opt.textContent = m;
+        el.machineFilter.appendChild(opt);
+      }
+      el.machineFilter.value = currentMachine;
+
+      const currentAgent = el.agentFilter.value;
+      const agents = Array.from(state.knownAgents).sort();
+      el.agentFilter.replaceChildren();
+      const allAgentOpt = document.createElement('option');
+      allAgentOpt.value = '';
+      allAgentOpt.textContent = 'All Agents';
+      el.agentFilter.appendChild(allAgentOpt);
+      for (const a of agents) {
+        const opt = document.createElement('option');
+        opt.value = a;
+        opt.textContent = a;
+        el.agentFilter.appendChild(opt);
+      }
+      el.agentFilter.value = currentAgent;
+    }
+
+    function renderInlineText(container, text) {
+      const parts = String(text || '').split(/(`[^`\n]+`)/g);
+      for (const part of parts) {
+        if (part.startsWith('`') && part.endsWith('`') && part.length >= 2) {
+          const code = document.createElement('code');
+          code.className = 'code-inline';
+          code.textContent = part.slice(1, -1);
+          container.appendChild(code);
+        } else if (part) {
+          container.appendChild(document.createTextNode(part));
+        }
+      }
+    }
+
+    function renderRichText(text) {
+      const fragment = document.createDocumentFragment();
+      const lines = String(text || '').split('\n');
+      let textLines = [];
+      let codeLines = [];
+      let inCode = false;
+      let codeLang = '';
+
+      function flushText() {
+        if (textLines.length === 0) return;
+        const p = document.createElement('div');
+        p.className = 'turn-text-block';
+        renderInlineText(p, textLines.join('\n'));
+        fragment.appendChild(p);
+        textLines = [];
+      }
+
+      function flushCode() {
+        const wrap = document.createElement('div');
+        wrap.className = 'code-block-wrap';
+        if (codeLang) {
+          const langBar = document.createElement('div');
+          langBar.className = 'code-block-lang';
+          langBar.textContent = codeLang;
+          wrap.appendChild(langBar);
+        }
+        const pre = document.createElement('pre');
+        pre.className = 'code-block';
+        pre.textContent = codeLines.join('\n');
+        wrap.appendChild(pre);
+        fragment.appendChild(wrap);
+        codeLines = [];
+        codeLang = '';
+      }
+
+      for (const line of lines) {
+        const fence = line.match(/^```(.*)$/);
+        if (fence) {
+          if (!inCode) {
+            flushText();
+            inCode = true;
+            codeLang = fence[1].trim();
+          } else {
+            flushCode();
+            inCode = false;
+          }
+          continue;
+        }
+        if (inCode) {
+          codeLines.push(line);
+        } else {
+          textLines.push(line);
+        }
+      }
+
+      if (inCode) {
+        flushCode();
+      }
+      flushText();
+      return fragment;
+    }
+
+    function renderSessionList() {
+      el.sessionList.replaceChildren();
+      el.sessionCountText.textContent =
+        state.total > state.sessions.length
+          ? `${state.sessions.length} of ${state.total} sessions`
+          : `${state.sessions.length} session${state.sessions.length === 1 ? '' : 's'}`;
+
+      if (state.sessions.length === 0) {
+        const empty = document.createElement('div');
+        empty.style.padding = '20px 12px';
+        empty.style.color = 'var(--text-muted)';
+        empty.style.fontSize = '13px';
+        empty.textContent = 'No matching sessions found.';
+        el.sessionList.appendChild(empty);
+        return;
+      }
+
+      for (const s of state.sessions) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `session-item${s.id === state.selectedId ? ' active' : ''}`;
+        btn.addEventListener('click', () => selectSession(s.id));
+
+        const top = document.createElement('div');
+        top.className = 'session-item-top';
+
+        const title = document.createElement('span');
+        title.className = 'session-item-title';
+        title.textContent = s.title || s.id;
+
+        const agentBadge = document.createElement('span');
+        agentBadge.className = agentBadgeClass(s.agent);
+        agentBadge.textContent = s.agent || 'unknown';
+
+        top.appendChild(title);
+        top.appendChild(agentBadge);
+        btn.appendChild(top);
+
+        const meta = document.createElement('div');
+        meta.className = 'session-item-meta';
+
+        const parts = [
+          s.machine || 'unknown-pc',
+          shortProject(s.project),
+          `${s.turn_count ?? 0} turns`,
+          formatDate(s.updated_at),
+        ];
+        meta.textContent = parts.join(' · ');
+        btn.appendChild(meta);
+
+        if (s.snippet || s.preview) {
+          const snip = document.createElement('div');
+          snip.className = 'session-snippet';
+          snip.textContent = s.snippet || s.preview;
+          btn.appendChild(snip);
+        }
+
+        el.sessionList.appendChild(btn);
+      }
+    }
+
+    async function fetchSessionMode(id, apiMode) {
+      const key = `${id}::${apiMode}`;
+      if (state.cache.has(key)) {
+        return state.cache.get(key);
+      }
+      const res = await fetch(
+        `/api/sessions/${encodeURIComponent(id)}?mode=${encodeURIComponent(apiMode)}`,
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || `Failed to load session (${res.status})`);
+      }
+      state.cache.set(key, data.session);
+      return data.session;
+    }
+
+    async function copyTextToClipboard(text) {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        try {
+          await navigator.clipboard.writeText(text);
+          return;
+        } catch {
+          // Fallback below for non-secure or restricted contexts
+        }
+      }
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    }
+
+    async function handleCopyResumePack(sessionId, button) {
+      const original = button.textContent;
+      button.disabled = true;
+      button.textContent = 'Preparing...';
+      try {
+        const resume = await fetchSessionMode(sessionId, 'resume_pack');
+        await copyTextToClipboard(resume.content || '');
+        button.textContent = 'Copied Resume Pack!';
+        showToast('Resume Pack copied to clipboard.', 'success');
+        setTimeout(() => {
+          button.textContent = original;
+          button.disabled = false;
+        }, 1600);
+      } catch (err) {
+        button.textContent = original;
+        button.disabled = false;
+        showToast(err.message || 'Failed to copy Resume Pack', 'error');
+      }
+    }
+
+    function renderDetail(session) {
+      el.detailPane.replaceChildren();
+      if (!session) {
+        const empty = document.createElement('div');
+        empty.className = 'detail-empty';
+        const h2 = document.createElement('h2');
+        h2.textContent = 'Select a session';
+        const p = document.createElement('p');
+        p.textContent =
+          'Browse synced conversations from Antigravity, DSH, Claude Code, and Codex, or copy a Resume Pack to continue work on another PC or agent.';
+        empty.appendChild(h2);
+        empty.appendChild(p);
+        el.detailPane.appendChild(empty);
+        return;
+      }
+
+      const header = document.createElement('div');
+      header.className = 'detail-header';
+
+      const titleRow = document.createElement('div');
+      titleRow.className = 'detail-title-row';
+
+      const title = document.createElement('h1');
+      title.className = 'detail-title';
+      title.textContent = session.title || session.id;
+
+      const actions = document.createElement('div');
+      actions.className = 'detail-actions';
+
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'btn btn-primary';
+      copyBtn.id = 'copyResumeBtn';
+      copyBtn.textContent = 'Copy Resume Pack';
+      copyBtn.addEventListener('click', () => handleCopyResumePack(session.id, copyBtn));
+      actions.appendChild(copyBtn);
+
+      titleRow.appendChild(title);
+      titleRow.appendChild(actions);
+      header.appendChild(titleRow);
+
+      const metaRow = document.createElement('div');
+      metaRow.className = 'detail-meta';
+
+      const agentBadge = document.createElement('span');
+      agentBadge.className = agentBadgeClass(session.agent);
+      agentBadge.textContent = session.agent || 'unknown';
+      metaRow.appendChild(agentBadge);
+
+      for (const item of [
+        `PC: ${session.machine || 'unknown'}`,
+        `Turns: ${session.turn_count ?? session.turns?.length ?? 0}`,
+        `Updated: ${formatDate(session.updated_at)}`,
+      ]) {
+        const chip = document.createElement('span');
+        chip.className = 'badge';
+        chip.textContent = item;
+        metaRow.appendChild(chip);
+      }
+
+      if (session.project) {
+        const proj = document.createElement('span');
+        proj.className = 'mono-chip';
+        proj.textContent = session.project;
+        proj.title = session.project;
+        metaRow.appendChild(proj);
+      }
+
+      if (session.relPath) {
+        const rel = document.createElement('span');
+        rel.className = 'mono-chip';
+        rel.textContent = session.relPath;
+        rel.title = session.relPath;
+        metaRow.appendChild(rel);
+      }
+
+      header.appendChild(metaRow);
+
+      const modeTabs = document.createElement('div');
+      modeTabs.className = 'mode-tabs';
+      const modes = [
+        { key: 'conversation', label: 'Conversation' },
+        { key: 'resume_pack', label: 'Resume Pack' },
+        { key: 'compact', label: 'Compact' },
+        { key: 'raw', label: 'Raw Markdown' },
+      ];
+      for (const m of modes) {
+        const tab = document.createElement('button');
+        tab.type = 'button';
+        tab.className = `tab-btn${state.viewMode === m.key ? ' active' : ''}`;
+        tab.textContent = m.label;
+        tab.addEventListener('click', () => switchViewMode(m.key));
+        modeTabs.appendChild(tab);
+      }
+      header.appendChild(modeTabs);
+      el.detailPane.appendChild(header);
+
+      const body = document.createElement('div');
+      body.className = 'detail-body';
+
+      if (state.viewMode === 'conversation') {
+        const artifacts = Array.isArray(session.artifacts) ? session.artifacts : [];
+        if (artifacts.length > 0) {
+          const artifactsPanel = document.createElement('section');
+          artifactsPanel.className = 'artifacts-panel';
+
+          const label = document.createElement('div');
+          label.className = 'section-label';
+          label.textContent = `Artifacts (${artifacts.length})`;
+          artifactsPanel.appendChild(label);
+
+          for (const art of artifacts) {
+            const details = document.createElement('details');
+            details.className = 'artifact-item';
+            const summary = document.createElement('summary');
+            summary.textContent = art.name || 'artifact';
+            const pre = document.createElement('pre');
+            pre.className = 'artifact-content';
+            pre.textContent = art.content || '';
+            details.appendChild(summary);
+            details.appendChild(pre);
+            artifactsPanel.appendChild(details);
+          }
+
+          body.appendChild(artifactsPanel);
+        }
+
+        const turnsWrap = document.createElement('section');
+        turnsWrap.className = 'turns';
+        const turns = Array.isArray(session.turns) ? session.turns : [];
+
+        if (turns.length === 0) {
+          const pre = document.createElement('pre');
+          pre.className = 'raw-view';
+          pre.textContent = session.content || 'No parsed conversation turns.';
+          turnsWrap.appendChild(pre);
+        } else {
+          for (const turn of turns) {
+            const role = turn.role === 'user' ? 'user' : 'assistant';
+            const card = document.createElement('article');
+            card.className = `turn-card ${role}`;
+
+            const turnHeader = document.createElement('div');
+            turnHeader.className = 'turn-header';
+
+            const left = document.createElement('div');
+            left.className = 'turn-role-wrap';
+
+            const roleEl = document.createElement('span');
+            roleEl.className = 'turn-role';
+            roleEl.textContent = role === 'user' ? 'User' : 'Assistant';
+            left.appendChild(roleEl);
+
+            if (Array.isArray(turn.tools) && turn.tools.length > 0) {
+              const toolsEl = document.createElement('div');
+              toolsEl.className = 'tool-badges';
+              for (const toolName of turn.tools) {
+                const tb = document.createElement('span');
+                tb.className = 'tool-badge';
+                tb.textContent = toolName;
+                toolsEl.appendChild(tb);
+              }
+              left.appendChild(toolsEl);
+            }
+
+            turnHeader.appendChild(left);
+
+            if (turn.timestamp) {
+              const ts = document.createElement('span');
+              ts.className = 'turn-ts';
+              ts.textContent = turn.timestamp;
+              turnHeader.appendChild(ts);
+            }
+
+            card.appendChild(turnHeader);
+
+            const contentEl = document.createElement('div');
+            contentEl.className = 'turn-body';
+            contentEl.appendChild(renderRichText(turn.text || ''));
+            card.appendChild(contentEl);
+
+            turnsWrap.appendChild(card);
+          }
+        }
+
+        body.appendChild(turnsWrap);
+      } else {
+        const pre = document.createElement('pre');
+        pre.className = 'raw-view';
+        pre.textContent = session.content || '';
+        body.appendChild(pre);
+      }
+
+      el.detailPane.appendChild(body);
+    }
+
+    async function selectSession(id) {
+      state.selectedId = id;
+      renderSessionList();
+      try {
+        const apiMode =
+          state.viewMode === 'conversation' || state.viewMode === 'raw'
+            ? 'full'
+            : state.viewMode;
+        const session = await fetchSessionMode(id, apiMode);
+        if (state.selectedId === id) {
+          state.activeSession = session;
+          renderDetail(session);
+        }
+      } catch (err) {
+        showToast(err.message || 'Failed to open session', 'error');
+      }
+    }
+
+    async function switchViewMode(viewMode) {
+      state.viewMode = viewMode;
+      if (!state.selectedId) return;
+      const apiMode =
+        viewMode === 'conversation' || viewMode === 'raw' ? 'full' : viewMode;
+      try {
+        const session = await fetchSessionMode(state.selectedId, apiMode);
+        state.activeSession = session;
+        renderDetail(session);
+      } catch (err) {
+        showToast(err.message || 'Failed to switch view mode', 'error');
+      }
+    }
+
+    async function loadSessions() {
+      el.statusText.textContent = 'Loading...';
+      const params = new URLSearchParams();
+      const q = el.searchInput.value.trim();
+      const agent = el.agentFilter.value;
+      const machine = el.machineFilter.value;
+      if (q) params.set('q', q);
+      if (agent) params.set('agent', agent);
+      if (machine) params.set('machine', machine);
+      params.set('limit', '200');
+
+      try {
+        const res = await fetch(`/api/sessions?${params.toString()}`);
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || `Failed to load sessions (${res.status})`);
+        }
+        state.sessions = data.sessions || [];
+        state.total = data.total ?? state.sessions.length;
+        state.vaultDir = data.vaultDir || '';
+        el.vaultPathPill.textContent = state.vaultDir || 'Vault';
+        el.vaultPathPill.title = state.vaultDir || '';
+        syncFilterOptions(state.sessions);
+        renderSessionList();
+        el.statusText.textContent = 'Ready';
+        if (!state.selectedId && state.sessions.length > 0) {
+          selectSession(state.sessions[0].id);
+        }
+      } catch (err) {
+        el.statusText.textContent = 'Error';
+        showToast(err.message || 'Failed to load sessions', 'error');
+      }
+    }
+
+    async function runSync({ pull, button, label }) {
+      button.disabled = true;
+      el.syncLocalBtn.disabled = true;
+      el.syncPullBtn.disabled = true;
+      const original = button.textContent;
+      button.textContent = 'Syncing...';
+      el.statusText.textContent = 'Syncing...';
+
+      try {
+        const res = await fetch('/api/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pull, exportLocal: true, push: false }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || `Sync failed (${res.status})`);
+        }
+        state.cache.clear();
+        const exported = data.exported || {};
+        const written = (exported.written ?? 0) + (exported.updated ?? 0);
+        showToast(
+          data.summary || `${label}: ${written} session(s) updated, ${data.indexed?.count ?? 0} indexed.`,
+          'success',
+        );
+        await loadSessions();
+        if (state.selectedId) {
+          await selectSession(state.selectedId);
+        }
+      } catch (err) {
+        showToast(err.message || `${label} failed`, 'error');
+      } finally {
+        button.textContent = original;
+        el.syncLocalBtn.disabled = false;
+        el.syncPullBtn.disabled = false;
+        el.statusText.textContent = 'Ready';
+      }
+    }
+
+    el.searchInput.addEventListener('input', () => {
+      clearTimeout(state.searchTimer);
+      state.searchTimer = setTimeout(loadSessions, 180);
+    });
+
+    el.searchInput.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        clearTimeout(state.searchTimer);
+        loadSessions();
+      }
+    });
+
+    el.agentFilter.addEventListener('change', loadSessions);
+    el.machineFilter.addEventListener('change', loadSessions);
+    el.syncLocalBtn.addEventListener('click', () =>
+      runSync({ pull: false, button: el.syncLocalBtn, label: 'Sync Local' }),
+    );
+    el.syncPullBtn.addEventListener('click', () =>
+      runSync({ pull: true, button: el.syncPullBtn, label: 'Pull & Sync' }),
+    );
+
+    loadSessions();
+  </script>
+</body>
+</html>

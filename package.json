@@ -1,0 +1,16 @@
+{
+  "name": "agent-vault",
+  "version": "0.1.0",
+  "description": "Cross-machine, cross-agent local session vault, sync CLI, HTTP viewer, and MCP server.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "agent-vault": "./bin/agent-vault.mjs",
+    "agent-vault-mcp": "./bin/agent-vault-mcp.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}
