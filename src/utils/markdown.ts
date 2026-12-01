@@ -7,6 +7,8 @@
  * 2. `parseSessionMarkdown` 修复 `nextFenceState` 遵循 CommonMark 规则（单行内联反引号
  *    ```` ```code``` ```` 不再误开围栏代码块），同时兼容新版 `<!-- sd:... -->` 锚点、历史
  *    `<!-- av:... -->` 锚点（无损防止正文中 `## Artifacts` / `### User` 碰撞）以及旧版 v0.1 `.md` 文件；
+ *    旧版导出器偶发遗漏代码围栏闭合，若围栏内出现带时间戳的 `### User/Assistant (...)` 轮次标题，
+ *    会自动隐式收尾该围栏，避免后续真实轮次被误当作代码吞掉；
  * 3. `buildResumePack` 支持展示 Git 上下文、为关键 Artifacts 分配更充裕的自适应配额
  *    （最高占 `maxChars` 的 25%，单个上限 2000 字符），并以 UTF-16 代理对安全方式截断，
  *    始终保留末尾的 `## Continuation Request` 提示；
@@ -414,6 +416,13 @@ const SD_TURN_MARKER_RE =
   /^<!--\s*(?:sd|av):turn\s+role="(user|assistant)"(?:\s+ts="((?:\\.|[^"\\])*)")?\s*-->$/i;
 
 /**
+ * 旧版 v0.1 Markdown 的轮次标题（必须带 ISO 时间戳）。
+ * 仅用于在旧版文档中判定“围栏内出现的真实轮次标题”，避免误伤正文/代码块里的同名裸标题。
+ */
+const LEGACY_TURN_HEADING_WITH_TS_RE =
+  /^###\s+(User|Assistant)\s*\(\s*\d{4}-\d{2}-\d{2}[T ][^)]*\)\s*$/i;
+
+/**
  * 预扫描文档正文（跳过围栏代码块内部）以判断是否采用防碰撞注释锚点格式（`sd:` 或旧版 `av:`）。
  */
 function detectCommentMarkerMode(lines: string[], bodyStart: number): boolean {
@@ -496,6 +505,17 @@ export function parseSessionMarkdown(markdownText: string | null | undefined): P
 
   for (let i = bodyStart; i < lines.length; i += 1) {
     const line = lines[i]!;
+
+    // 旧版导出器偶发遗漏代码围栏闭合：仅在旧版标题解析模式下，带时间戳的真实轮次标题可隐式结束围栏，
+    // 避免围栏后的轮次被整体吞入上一条消息（正文与代码围栏内容仍完整保留在上一条消息的 text 中）。
+    if (
+      fence &&
+      !useMarkerMode &&
+      section === 'conversation' &&
+      LEGACY_TURN_HEADING_WITH_TS_RE.test(line)
+    ) {
+      fence = null;
+    }
 
     if (!fence) {
       if (useMarkerMode) {

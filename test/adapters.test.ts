@@ -513,6 +513,51 @@ test('markdown: sanitizeId, collision-safe round-trip, inline triple-backtick sa
   assert.equal(parsedLegacy.turns[1]!.role, 'assistant');
   assert.equal(parsedLegacy.turns[1]!.text, 'Recovered cleanly after inline backticks.');
 
+  // 旧版 v0.1 文档若遗漏代码围栏闭合，围栏内后续带时间戳的轮次标题仍应被识别，
+  // 避免真实轮次被整体吞入上一条消息。
+  const unclosedFenceLegacyMd = [
+    '---',
+    'id: "legacy-2"',
+    'agent: "antigravity"',
+    'title: "Unclosed fence"',
+    'machine: "PC"',
+    'project: "D:/repo"',
+    'created_at: "2026-11-28T10:00:00.000Z"',
+    'updated_at: "2026-11-28T10:04:00.000Z"',
+    'turn_count: 4',
+    'source_hash: "abcdef1234567890"',
+    '---',
+    '',
+    '## Conversation',
+    '',
+    '### User (2026-11-28T10:00:00.000Z)',
+    '',
+    'Draw the topology.',
+    '',
+    '### Assistant (2026-11-28T10:01:00.000Z)',
+    '',
+    'Here it is:',
+    '',
+    '   ```text',
+    '   [A] -> [B]',
+    '',
+    '### User (2026-11-28T10:02:00.000Z)',
+    '',
+    'Thanks, continue.',
+    '',
+    '### Assistant (2026-11-28T10:03:00.000Z)',
+    '',
+    'Continuing after the malformed fence.',
+  ].join('\n');
+  const parsedUnclosedFence = parseSessionMarkdown(unclosedFenceLegacyMd);
+  assert.equal(parsedUnclosedFence.turns.length, 4);
+  assert.ok(parsedUnclosedFence.turns[1]!.text.includes('```text'));
+  assert.ok(parsedUnclosedFence.turns[1]!.text.includes('[A] -> [B]'));
+  assert.equal(parsedUnclosedFence.turns[2]!.role, 'user');
+  assert.equal(parsedUnclosedFence.turns[2]!.text, 'Thanks, continue.');
+  assert.equal(parsedUnclosedFence.turns[3]!.role, 'assistant');
+  assert.equal(parsedUnclosedFence.turns[3]!.text, 'Continuing after the malformed fence.');
+
   // Resume Pack: 校验预算、Git 展示、产物充裕配额（>500 字符不被过早截断）以及 Footer 保底
   const manyTurns = Array.from({ length: 40 }, (_, i) => ({
     role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
