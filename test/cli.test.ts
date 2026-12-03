@@ -73,6 +73,26 @@ describe('SessionDock CLI Parser & Commands (v0.2.0)', () => {
     const pushEqTrue = parseCliArgs(['sync', '--push=true']);
     assert.equal(pushEqTrue.values.push, true);
 
+    const watchLog = parseCliArgs([
+      'watch',
+      '--log-file',
+      '~/.session-dock/watch.log',
+      '--debounce',
+      '30',
+      '--no-push',
+    ]);
+    assert.equal(watchLog.values['log-file'], '~/.session-dock/watch.log');
+    assert.equal(watchLog.values.debounce, '30');
+    assert.equal(watchLog.values.push, false);
+
+    const pruneDry = parseCliArgs(['prune', '--agent', 'antigravity', '--dry-run', '--json']);
+    assert.equal(pruneDry.values.agent, 'antigravity');
+    assert.equal(pruneDry.values['dry-run'], true);
+    assert.equal(pruneDry.values.json, true);
+
+    const pruneNotDry = parseCliArgs(['prune', '--dry-run=false']);
+    assert.equal(pruneNotDry.values['dry-run'], false);
+
     assert.throws(() => parseCliArgs(['sync', '--push=maybe']), /Invalid boolean value/i);
     assert.throws(() => parseCliArgs(['sync', '--unknown-option']), /Unknown option/i);
 
@@ -460,5 +480,183 @@ describe('SessionDock CLI Parser & Commands (v0.2.0)', () => {
     });
     assert.match(helpStdout, /session-dock v0\.2\.0/);
     assert.match(helpStdout, /dsh-relay/);
+    assert.match(helpStdout, /prune/);
+    assert.match(helpStdout, /clean-dsh/);
+    assert.match(helpStdout, /--log-file/);
+  });
+
+  test('CLI prune supports --dry-run preview and actual removal of zero-user UUID subagent noise', async (t) => {
+    const root = makeTempDir('sd-cli-prune-');
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+    const vaultDir = path.join(root, 'vault');
+    const configPath = path.join(root, 'config.json');
+    const noiseId = '11111111-2222-3333-4444-555555555555';
+
+    writeSessionsToVault(vaultDir, [
+      {
+        id: 'human-sess-001',
+        agent: 'antigravity',
+        title: 'Real Human Conversation',
+        machine: 'PC-1',
+        project: 'D:/Code/real-app',
+        createdAt: '2026-12-01T10:00:00.000Z',
+        updatedAt: '2026-12-01T10:10:00.000Z',
+        turns: [
+          { role: 'user', timestamp: '2026-12-01T10:00:00.000Z', text: 'Please fix the bug.' },
+          { role: 'assistant', timestamp: '2026-12-01T10:10:00.000Z', text: 'Fixed!' },
+        ],
+      },
+      {
+        id: noiseId,
+        agent: 'antigravity',
+        title: noiseId,
+        machine: 'PC-1',
+        project: '',
+        createdAt: '2026-12-01T11:00:00.000Z',
+        updatedAt: '2026-12-01T11:05:00.000Z',
+        turns: [
+          { role: 'assistant', timestamp: '2026-12-01T11:05:00.000Z', text: 'Swarm worker output' },
+        ],
+      },
+    ]);
+
+    // 1. --dry-run 仅预览不删除
+    const dryOut = captureStream();
+    const dryCode = await runCli(
+      ['prune', '--agent', 'antigravity', '--dry-run', '--vault', vaultDir, '--config', configPath, '--json'],
+      { stdout: dryOut.stream, stderr: captureStream().stream },
+    );
+    assert.equal(dryCode, 0);
+    const dryJson = JSON.parse(dryOut.text()) as {
+      scanned: number;
+      matched: number;
+      removed: number;
+      dryRun: boolean;
+      files: string[];
+    };
+    assert.equal(dryJson.dryRun, true);
+    assert.equal(dryJson.scanned, 2);
+    assert.equal(dryJson.matched, 1);
+    assert.equal(dryJson.removed, 0);
+    assert.equal(dryJson.files.length, 1);
+    assert.equal(fs.existsSync(path.join(vaultDir, dryJson.files[0])), true);
+
+    // 2. 实际执行 prune 清理噪音并更新 SQLite 索引
+    const runOut = captureStream();
+    const runCode = await runCli(
+      ['prune', '--vault', vaultDir, '--config', configPath, '--json'],
+      { stdout: runOut.stream, stderr: captureStream().stream },
+    );
+    assert.equal(runCode, 0);
+    const runJson = JSON.parse(runOut.text()) as {
+      matched: number;
+      removed: number;
+      dryRun: boolean;
+      files: string[];
+    };
+    assert.equal(runJson.dryRun, false);
+    assert.equal(runJson.matched, 1);
+    assert.equal(runJson.removed, 1);
+    assert.equal(fs.existsSync(path.join(vaultDir, runJson.files[0])), false);
+
+    // 确认人类会话完好无损且 list 仅剩 1 条
+    const listOut = captureStream();
+    await runCli(['list', '--vault', vaultDir, '--config', configPath, '--json'], {
+      stdout: listOut.stream,
+      stderr: captureStream().stream,
+    });
+    const listed = JSON.parse(listOut.text()) as { total: number; sessions: Array<{ id: string }> };
+    assert.equal(listed.total, 1);
+    assert.equal(listed.sessions[0].id, 'human-sess-001');
+  });
+
+  test('CLI clean-dsh supports --dry-run preview and idempotent rewrite of dirty DSH vault JSONs', async (t) => {
+    const root = makeTempDir('sd-cli-clean-dsh-');
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+    const vaultDir = path.join(root, 'vault');
+    const configPath = path.join(root, 'config.json');
+    const dshDir = path.join(vaultDir, 'sessions', 'dsh', '2026-11');
+    fs.mkdirSync(dshDir, { recursive: true });
+
+    const dirtyPath = path.join(dshDir, 'session-cli-dirty-1.json');
+    fs.writeFileSync(
+      dirtyPath,
+      JSON.stringify(
+        {
+          schemaVersion: 2,
+          id: 'session-cli-dirty-1',
+          agent: 'dsh',
+          title: 'CLI Dirty DSH',
+          machine: 'PC-REMOTE',
+          project: 'D:/Code/cli-dsh',
+          createdAt: '2026-11-25T08:00:00.000Z',
+          updatedAt: '2026-11-25T08:05:00.000Z',
+          sourceHash: 'legacyhash1',
+          turnCount: 5,
+          turns: [
+            { role: 'user', timestamp: '2026-11-25T08:00:00.000Z', text: 'Current runtime context. Old', tools: [] },
+            { role: 'user', timestamp: '2026-11-25T08:01:00.000Z', text: 'CLI DSH user question', tools: [] },
+            { role: 'assistant', timestamp: '2026-11-25T08:02:00.000Z', text: 'Narration step...', tools: ['bash'] },
+            { role: 'user', timestamp: '2026-11-25T08:03:00.000Z', text: 'Time sampled while preparing turn 1, step 2: 2026-11-25', tools: [] },
+            { role: 'assistant', timestamp: '2026-11-25T08:05:00.000Z', text: '<think>reasoning</think>CLI DSH final answer', tools: [] },
+          ],
+          artifacts: [],
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+
+    const dryOut = captureStream();
+    const dryCode = await runCli(
+      ['clean-dsh', '--dry-run', '--vault', vaultDir, '--config', configPath, '--json'],
+      { stdout: dryOut.stream, stderr: captureStream().stream },
+    );
+    assert.equal(dryCode, 0);
+    const dryJson = JSON.parse(dryOut.text()) as {
+      scanned: number;
+      matched: number;
+      cleaned: number;
+      turnsBefore: number;
+      turnsAfter: number;
+      dryRun: boolean;
+    };
+    assert.equal(dryJson.dryRun, true);
+    assert.equal(dryJson.scanned, 1);
+    assert.equal(dryJson.matched, 1);
+    assert.equal(dryJson.cleaned, 0);
+    assert.equal(dryJson.turnsBefore, 5);
+    assert.equal(dryJson.turnsAfter, 2);
+
+    const cleanOut = captureStream();
+    const cleanCode = await runCli(
+      ['clean-dsh', '--vault', vaultDir, '--config', configPath, '--json'],
+      { stdout: cleanOut.stream, stderr: captureStream().stream },
+    );
+    assert.equal(cleanCode, 0);
+    const cleanJson = JSON.parse(cleanOut.text()) as {
+      matched: number;
+      cleaned: number;
+      turnsBefore: number;
+      turnsAfter: number;
+      dryRun: boolean;
+    };
+    assert.equal(cleanJson.dryRun, false);
+    assert.equal(cleanJson.matched, 1);
+    assert.equal(cleanJson.cleaned, 1);
+    assert.equal(cleanJson.turnsBefore, 5);
+    assert.equal(cleanJson.turnsAfter, 2);
+
+    const showOut = captureStream();
+    await runCli(
+      ['show', 'session-cli-dirty-1', '--agent', 'dsh', '--mode', 'full', '--vault', vaultDir, '--config', configPath],
+      { stdout: showOut.stream, stderr: captureStream().stream },
+    );
+    assert.match(showOut.text(), /CLI DSH final answer/);
+    assert.doesNotMatch(showOut.text(), /Narration step/);
+    assert.doesNotMatch(showOut.text(), /Current runtime context/);
   });
 });

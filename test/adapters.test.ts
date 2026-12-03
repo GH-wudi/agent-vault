@@ -18,15 +18,21 @@ import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import zlib from 'node:zlib';
 
-import { antigravityAdapter } from '../src/adapters/antigravity.ts';
+import { antigravityAdapter, unwrapToolArgString } from '../src/adapters/antigravity.ts';
 import {
   buildFileFingerprint,
   compareSessionFreshness,
   getProjectGitContext,
+  normalizeProjectPath,
 } from '../src/adapters/base.ts';
 import { claudeAdapter } from '../src/adapters/claude.ts';
 import { codexAdapter } from '../src/adapters/codex.ts';
 import { decodeWorkspaceSlug, dshAdapter } from '../src/adapters/dsh.ts';
+import {
+  cleanDshTurns,
+  isDshSyntheticUserText,
+  stripThinkingTags,
+} from '../src/utils/dsh-clean.ts';
 import {
   ADAPTERS,
   collectAllSessions,
@@ -142,6 +148,7 @@ test('config: expandHome, defaultConfig, loadConfig merge, saveConfig, resolveVa
   const def = defaultConfig();
   assert.equal(def.redactSecrets, true);
   assert.ok(def.agents.antigravity && def.agents.dsh && def.agents.claude && def.agents.codex);
+  assert.equal(def.agents.antigravity.includeSubagents, false);
   assert.equal(def.sync.backend, 'git');
   assert.equal(def.sync.timeoutMs, 60_000);
   assert.equal(def.sync.autoRetryPush, true);
@@ -782,9 +789,164 @@ test('antigravityAdapter: infers project from tool_calls paths (.git ancestor & 
   const sGit = sessions.find((s) => s.id === 'ag-infer-git');
   const sCommon = sessions.find((s) => s.id === 'ag-infer-common');
   assert.ok(sGit);
-  assert.equal(sGit.project, gitRepoDir.replace(/\\/g, '/'));
+  assert.equal(sGit.project, normalizeProjectPath(gitRepoDir));
   assert.ok(sCommon);
   assert.equal(sCommon.project, 'Z:/NonExistent/awesome-app');
+});
+
+test('base: normalizeProjectPath uppercases Windows drive letters and cleans trailing slashes', () => {
+  assert.equal(normalizeProjectPath('d:\\Code\\app\\'), 'D:/Code/app');
+  assert.equal(normalizeProjectPath('d:/Code/foo///'), 'D:/Code/foo');
+  assert.equal(normalizeProjectPath('c:\\'), 'C:/');
+  assert.equal(normalizeProjectPath('d:'), 'D:');
+  assert.equal(normalizeProjectPath('D:\\Code\\App'), 'D:/Code/App');
+  assert.equal(normalizeProjectPath('/home/dev/repo/'), '/home/dev/repo');
+  assert.equal(normalizeProjectPath('/'), '/');
+  assert.equal(normalizeProjectPath(''), '');
+});
+
+test('antigravityAdapter: unwraps double-JSON-encoded tool_calls args & file URIs and normalizes drive letter', (t) => {
+  // 直接验证双重 JSON 编码解包逻辑
+  assert.equal(
+    unwrapToolArgString('"d:\\\\Code\\\\repo\\\\a.ts"'),
+    'd:\\Code\\repo\\a.ts',
+  );
+  assert.equal(unwrapToolArgString('d:\\Code\\plain.ts'), 'd:\\Code\\plain.ts');
+
+  const tmp = makeTempDir(t);
+  const brainDir = path.join(tmp, 'brain');
+
+  // 场景 A：真实 Antigravity 格式 —— args.Path 被双重 JSON 编码，且盘符为小写 d:
+  const sessDoubleEncoded = path.join(brainDir, 'ag-double-json');
+  writeJsonl(path.join(sessDoubleEncoded, '.system_generated', 'logs', 'transcript.jsonl'), [
+    {
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      created_at: '2026-12-03T01:00:00Z',
+      content: '<USER_REQUEST>Inspect package.json</USER_REQUEST>',
+    },
+    {
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-03T01:00:05Z',
+      tool_calls: [
+        {
+          name: 'read_file',
+          args: { Path: JSON.stringify('d:\\Code\\repo\\a.ts') },
+        },
+      ],
+      content: 'Read a.ts.',
+    },
+  ]);
+
+  // 场景 B：扩展字段 FilePath / TargetDirectory / AbsoluteUri (`file:///`) 同样支持解包与统一大写盘符
+  const sessUriAndExtended = path.join(brainDir, 'ag-uri-keys');
+  writeJsonl(path.join(sessUriAndExtended, '.system_generated', 'logs', 'transcript.jsonl'), [
+    {
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      created_at: '2026-12-03T01:05:00Z',
+      content: '<USER_REQUEST>Check URI paths</USER_REQUEST>',
+    },
+    {
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-03T01:05:05Z',
+      tool_calls: [
+        {
+          name: 'view_file',
+          args: {
+            AbsoluteUri: JSON.stringify('file:///e:/Work/sync-proj/src/index.ts'),
+            TargetDirectory: JSON.stringify('e:\\Work\\sync-proj\\test'),
+          },
+        },
+      ],
+      content: 'Inspected URI paths.',
+    },
+  ]);
+
+  const sessions = antigravityAdapter.collectSessions({ paths: [brainDir] }, { machine: 'PC-AG' });
+  const sDouble = sessions.find((s) => s.id === 'ag-double-json');
+  const sUri = sessions.find((s) => s.id === 'ag-uri-keys');
+  assert.ok(sDouble);
+  assert.equal(sDouble.project, 'D:/Code/repo');
+  assert.ok(sUri);
+  assert.equal(sUri.project, 'E:/Work/sync-proj');
+});
+
+test('antigravityAdapter: skips zero-user-turn Swarm/subagent sessions by default and includes them when includeSubagents=true', (t) => {
+  const tmp = makeTempDir(t);
+  const brainDir = path.join(tmp, 'brain');
+
+  // 真实用户会话
+  const humanDir = path.join(brainDir, 'human-sess-001');
+  writeJsonl(path.join(humanDir, '.system_generated', 'logs', 'transcript.jsonl'), [
+    {
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      created_at: '2026-12-03T02:00:00Z',
+      content: '<USER_REQUEST>Real human prompt</USER_REQUEST>',
+    },
+    {
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-03T02:00:05Z',
+      content: 'Real assistant reply.',
+    },
+  ]);
+
+  // 内部 Swarm Worker / Subagent 噪声会话（仅有 SYSTEM_MESSAGE + MODEL 响应，零 user 轮次）
+  const workerId = 'f78019fc-80c1-4722-ad5c-7ee8f702148c';
+  const workerDir = path.join(brainDir, workerId);
+  writeJsonl(path.join(workerDir, '.system_generated', 'logs', 'transcript.jsonl'), [
+    {
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      created_at: '2026-12-03T02:01:00Z',
+      content: 'You are a swarm worker. Your assignment...',
+    },
+    {
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-03T02:01:05Z',
+      tool_calls: [{ name: 'read_board', args: { limit: '20' } }],
+      content: 'Completed internal worker task.',
+    },
+  ]);
+  fs.writeFileSync(path.join(workerDir, 'notes.md'), '# internal scratch note\n', 'utf8');
+
+  // 默认（未传 includeSubagents）应跳过零用户轮次子代理会话
+  const defaultSessions = antigravityAdapter.collectSessions(
+    { paths: [brainDir] },
+    { machine: 'PC-AG' },
+  );
+  assert.deepEqual(
+    defaultSessions.map((s) => s.id),
+    ['human-sess-001'],
+  );
+
+  // 显式 includeSubagents: false 同样跳过
+  const explicitFalse = antigravityAdapter.collectSessions(
+    { paths: [brainDir], includeSubagents: false },
+    { machine: 'PC-AG' },
+  );
+  assert.deepEqual(
+    explicitFalse.map((s) => s.id),
+    ['human-sess-001'],
+  );
+
+  // 显式 includeSubagents: true 时应完整保留子代理会话
+  const withSubagents = antigravityAdapter.collectSessions(
+    { paths: [brainDir], includeSubagents: true },
+    { machine: 'PC-AG' },
+  );
+  assert.deepEqual(
+    withSubagents.map((s) => s.id).sort(),
+    [workerId, 'human-sess-001'].sort(),
+  );
+  const workerSess = withSubagents.find((s) => s.id === workerId)!;
+  assert.equal(workerSess.turns.length, 1);
+  assert.equal(workerSess.turns[0]!.role, 'assistant');
 });
 
 test('dshAdapter: reads multi-frame zstd, root session_projcache fallback, salvages truncated tail, ignores credentials', (t) => {
@@ -825,7 +987,20 @@ test('dshAdapter: reads multi-frame zstd, root session_projcache fallback, salva
       { type: 'session', id: sid1, createdAt: 1786646916000 },
       { type: 'assistant/chunk', time: 1786646916500, data: { chunk: 'ignored' } },
       { type: 'reasoning-chunks', time0: 1786646916600, data: { texts: ['ignored'] } },
-      { type: 'user/message', time: 1786646917000, data: { content: [{ type: 'text', text: 'Hello DSH' }] } },
+      { type: 'user/message', time: 1786646917000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Hello DSH' }] } },
+      {
+        type: 'assistant/message',
+        time: 1786646917500,
+        data: {
+          message: {
+            content: [
+              { type: 'reasoning', text: 'internal thoughts step 1' },
+              { type: 'text', text: 'Let me run bash to inspect first.' },
+              { type: 'tool-call', name: 'bash' },
+            ],
+          },
+        },
+      },
       { type: 'tool/result', time: 1786646918000, data: {} },
       { type: 'request/header', time: 1786646918500, data: {} },
       { type: 'agent/inbox/spliced', time: 1786646918600, data: {} },
@@ -835,8 +1010,7 @@ test('dshAdapter: reads multi-frame zstd, root session_projcache fallback, salva
         data: {
           message: {
             content: [
-              { type: 'reasoning', text: 'internal thoughts' },
-              { type: 'tool-call', name: 'bash' },
+              { type: 'reasoning', text: 'internal thoughts final' },
               { type: 'text', text: 'DSH v4 answer' },
             ],
           },
@@ -911,6 +1085,172 @@ test('dshAdapter: reads multi-frame zstd, root session_projcache fallback, salva
   assert.equal(s3.turns.length, 1);
   assert.equal(s3.turns[0]!.text, 'Live write prompt');
   assert.ok(warnings.some((w) => w.includes('Salvaged') && w.includes(sid3)));
+});
+
+test('dshAdapter & dsh-clean: strips thinking blocks, inline <think> tags, intermediate narration, synthetic users & aborted steps', (t) => {
+  // 1. stripThinkingTags 单元测试：剥离正文思考标签并保留代码块示例
+  const rawTagged = [
+    '<think>\nHidden internal chain of thought\n</think>',
+    'Real prose with `<think>inline-code-preserved</think>` intact.',
+    '',
+    '```xml',
+    '<thinking>code-fence-preserved</thinking>',
+    '```',
+    '',
+    '<thought>more hidden reasoning</thought>',
+    'Trailing line',
+    '<reasoning>unclosed tail reasoning',
+  ].join('\n');
+  const stripped = stripThinkingTags(rawTagged);
+  assert.match(stripped, /Real prose with `<think>inline-code-preserved<\/think>` intact\./);
+  assert.match(stripped, /<thinking>code-fence-preserved<\/thinking>/);
+  assert.doesNotMatch(stripped, /Hidden internal chain of thought/);
+  assert.doesNotMatch(stripped, /more hidden reasoning/);
+  assert.doesNotMatch(stripped, /unclosed tail reasoning/);
+
+  // 2. isDshSyntheticUserText 规则覆盖检查
+  assert.equal(isDshSyntheticUserText('<system-reminder>\nSkill list'), true);
+  assert.equal(isDshSyntheticUserText('Current runtime context. Snapshot'), true);
+  assert.equal(isDshSyntheticUserText('Time sampled while preparing turn 2, step 1: 2026-12-01'), true);
+  assert.equal(isDshSyntheticUserText('Background subagent abcdef12-3456 finished'), true);
+  assert.equal(isDshSyntheticUserText('请帮我写一段 XML 解析 `<system-reminder>`'), false);
+
+  // 3. cleanDshTurns 直接测试：跨系统插入事件合并助手链，丢弃中断空卡片
+  const directCleaned = cleanDshTurns([
+    { role: 'user', timestamp: 't0', text: 'The approval policy changed from "ask" to "never".', tools: [] },
+    { role: 'user', timestamp: 't1', text: 'Question 1', tools: [] },
+    { role: 'assistant', timestamp: 't2', text: 'Let me check...', tools: ['read'] },
+    { role: 'user', timestamp: 't3', text: 'Background subagent 12345678-aaaa finished', tools: [] },
+    { role: 'assistant', timestamp: 't4', text: '<think>secret</think>Answer 1 with `<code>`', tools: ['grep'] },
+    { role: 'user', timestamp: 't5', text: 'Aborted question', tools: [] },
+    { role: 'assistant', timestamp: 't6', text: '', tools: ['pwsh'] },
+  ]);
+  assert.equal(directCleaned.length, 3);
+  assert.deepEqual(directCleaned[0], { role: 'user', timestamp: 't1', text: 'Question 1', tools: [] });
+  assert.deepEqual(directCleaned[1], {
+    role: 'assistant',
+    timestamp: 't4',
+    text: 'Answer 1 with `<code>`',
+    tools: ['read', 'grep'],
+  });
+  assert.deepEqual(directCleaned[2], { role: 'user', timestamp: 't5', text: 'Aborted question', tools: [] });
+
+  // 4. dshAdapter 端到端解析真实风格 v4 Zstd 事件流
+  const tmp = makeTempDir(t);
+  const dshDir = path.join(tmp, '.dsh');
+  const sid = 'session-think-filter-001';
+  const sessDir = path.join(dshDir, 'sessions', '--D-Code-clean--', sid);
+  fs.mkdirSync(sessDir, { recursive: true });
+
+  const packFrames = (events: unknown[]): Buffer =>
+    Buffer.concat(events.map((e) => zlib.zstdCompressSync(Buffer.from(`${JSON.stringify(e)}\n`))));
+
+  const stream = packFrames([
+    { type: 'session', id: sid, createdAt: 1786650000000 },
+    { type: 'turn/start', time: 1786650000500 },
+    // 各类非 user 来源注入必须全部跳过
+    { type: 'user/message', time: 1786650001000, data: { source: { kind: 'user-approval' }, content: [{ type: 'text', text: 'Policy updated' }] } },
+    { type: 'user/message', time: 1786650002000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Explain how DSH thinking works.' }] } },
+    { type: 'user/message', time: 1786650002100, data: { source: { kind: 'runtime-context' }, content: [{ type: 'text', text: 'Current runtime context. Snapshot' }] } },
+    { type: 'user/message', time: 1786650002200, data: { source: { kind: 'skill-catalog' }, content: [{ type: 'text', text: '<system-reminder>\nskills' }] } },
+    { type: 'user/message', time: 1786650002300, data: { source: { kind: 'time-context' }, content: [{ type: 'text', text: 'Time sampled while preparing turn 1, step 1: 2026-12-01' }] } },
+    // 旧版无 source 字段但匹配合成文本，也应跳过
+    { type: 'user/message', time: 1786650002400, data: { content: [{ type: 'text', text: 'Current runtime context. Legacy snapshot' }] } },
+    // 独立推理事件 + 中间旁白工具调用步骤
+    { type: 'assistant/thinking', time: 1786650002500, data: { text: 'Ignored thinking event' } },
+    {
+      type: 'assistant/message',
+      time: 1786650003000,
+      data: {
+        message: {
+          content: [
+            { type: 'reasoning', text: 'Secret step 1 reasoning' },
+            { type: 'thinking', text: 'Secret thinking block' },
+            { type: 'thought', text: 'Secret thought block' },
+            { type: 'analysis', text: 'Secret analysis block' },
+            { type: 'text', text: 'I will check the files first.' },
+            { type: 'tool-call', name: 'read' },
+          ],
+        },
+      },
+    },
+    { type: 'user/message', time: 1786650003500, data: { source: { kind: 'subagent-settled' }, content: [{ type: 'text', text: 'Background subagent abcdef12-3456 finished' }] } },
+    {
+      type: 'assistant/message',
+      time: 1786650004000,
+      data: {
+        message: {
+          content: [
+            { type: 'reasoning', text: 'Secret step 2 reasoning' },
+            { type: 'text', text: 'Now searching symbols.' },
+            { type: 'tool-call', name: 'grep' },
+          ],
+        },
+      },
+    },
+    {
+      type: 'assistant/message',
+      time: 1786650005000,
+      data: {
+        message: {
+          content: [
+            { type: 'redacted_thinking', text: 'Redacted thoughts' },
+            { type: 'text', text: '<think>inline hidden</think>Final clean DSH answer with `<think>literal</think>`.' },
+          ],
+        },
+      },
+    },
+    { type: 'turn/end', time: 1786650005500 },
+    // 第二轮中断（仅工具调用旁白，无最终答复）：不应泄漏 tools 或产生空助手卡
+    { type: 'turn/start', time: 1786650006000 },
+    { type: 'user/message', time: 1786650006100, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Second aborted question' }] } },
+    {
+      type: 'assistant/message',
+      time: 1786650007000,
+      data: {
+        message: {
+          content: [
+            { type: 'text', text: 'Starting pwsh before abort...' },
+            { type: 'tool-call', name: 'pwsh' },
+          ],
+        },
+      },
+    },
+    { type: 'turn/end', time: 1786650007500 },
+    // 第三轮正常回复：验证没有泄漏上一轮中断的 pwsh 工具
+    { type: 'turn/start', time: 1786650008000 },
+    { type: 'user/message', time: 1786650008100, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Third clean question' }] } },
+    {
+      type: 'assistant/message',
+      time: 1786650009000,
+      data: {
+        message: {
+          content: [{ type: 'text', text: 'Third clean answer' }],
+        },
+      },
+    },
+    { type: 'turn/end', time: 1786650009500 },
+  ]);
+
+  fs.writeFileSync(path.join(sessDir, 'session.v4.jsonl.zstd'), stream);
+
+  const collected = dshAdapter.collectSessions({ paths: [dshDir] }, { machine: 'PC-CLEAN', warnings: [] });
+  assert.equal(collected.length, 1);
+  const s = collected[0]!;
+  assert.equal(s.turns.length, 5);
+  assert.equal(s.turns[0]!.role, 'user');
+  assert.equal(s.turns[0]!.text, 'Explain how DSH thinking works.');
+  assert.equal(s.turns[1]!.role, 'assistant');
+  assert.equal(s.turns[1]!.text, 'Final clean DSH answer with `<think>literal</think>`.');
+  assert.deepEqual(s.turns[1]!.tools, ['read', 'grep']);
+  // 第二轮用户提问保留，被中断的工具旁白未产生任何空卡片，也未把 pwsh 泄漏给第三轮
+  assert.equal(s.turns[2]!.role, 'user');
+  assert.equal(s.turns[2]!.text, 'Second aborted question');
+  assert.equal(s.turns[3]!.role, 'user');
+  assert.equal(s.turns[3]!.text, 'Third clean question');
+  assert.equal(s.turns[4]!.role, 'assistant');
+  assert.equal(s.turns[4]!.text, 'Third clean answer');
+  assert.deepEqual(s.turns[4]!.tools, []);
 });
 
 test('claudeAdapter: skips tool_result/thinking/subagents/isMeta, extracts summary title, groups same message.id', (t) => {

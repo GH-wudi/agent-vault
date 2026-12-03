@@ -10,7 +10,9 @@
  *    对长度 `< 3` 字符的短词（如 `"AI"`、`"会话"`）自动无缝降级为 `LIKE '%...%' ESCAPE '\'`；
  * 4. 提供按项目精确分组的 `listProjects()` 聚合查询与 `projectExact` 精确筛选，支撑侧边栏项目树；
  * 5. 维护 `source_cache` 表供适配器按 `(mtimeMs:size)` 指纹执行增量采集，
- *    并维护 `kv_meta` 表存储 `last_pull_at` 等本地状态（用于 MCP Lazy Pull TTL）。
+ *    并维护 `kv_meta` 表存储 `last_pull_at` 等本地状态（用于 MCP Lazy Pull TTL）；
+ * 6. 索引 DSH 会话时自动通过 `cleanDshTurns()` 剔除思考过程与系统注入内容，并依据
+ *    `INDEX_SANITIZER_VERSION` 在规则升级后自动触发一次性增量重索引。
  */
 
 import fs from 'node:fs';
@@ -28,7 +30,12 @@ import type {
   SourceFileCacheHit,
   VaultFacets,
 } from '../types.ts';
+import { cleanDshTurns } from '../utils/dsh-clean.ts';
 import { parseSessionMarkdown, sanitizeId } from '../utils/markdown.ts';
+
+/** 索引清洗规则版本号：升级后会自动触发对本地缓存 DSH 会话行的一次性重索引 */
+const INDEX_SANITIZER_META_KEY = 'index_sanitizer_version';
+const INDEX_SANITIZER_VERSION = 'dsh-clean-v1';
 
 /** 列表/检索过滤条件 */
 export interface SessionQueryFilter {
@@ -399,7 +406,7 @@ function parseDiskSessionFile(file: DiskSessionFile): UpsertSessionRowInput | nu
     const agent = typeof obj.agent === 'string' && obj.agent.trim()
       ? obj.agent.trim()
       : fallbackAgent;
-    const turns: SessionTurn[] = Array.isArray(obj.turns)
+    const rawTurns: SessionTurn[] = Array.isArray(obj.turns)
       ? obj.turns.map((t) => ({
           role: t?.role === 'assistant' ? 'assistant' : 'user',
           timestamp: String(t?.timestamp ?? ''),
@@ -407,6 +414,8 @@ function parseDiskSessionFile(file: DiskSessionFile): UpsertSessionRowInput | nu
           tools: Array.isArray(t?.tools) ? t.tools.map((tool) => String(tool)) : [],
         }))
       : [];
+    const isDsh = agent.toLowerCase() === 'dsh';
+    const turns = isDsh ? cleanDshTurns(rawTurns) : rawTurns;
     const artifacts: SessionArtifact[] = Array.isArray(obj.artifacts)
       ? obj.artifacts
           .filter((a) => Boolean(a && a.name))
@@ -434,8 +443,9 @@ function parseDiskSessionFile(file: DiskSessionFile): UpsertSessionRowInput | nu
             }
           : undefined,
       sourceHash: String(obj.sourceHash ?? obj.source_hash ?? ''),
-      turnCount:
-        typeof obj.turnCount === 'number' && Number.isFinite(obj.turnCount)
+      turnCount: isDsh
+        ? turns.length
+        : typeof obj.turnCount === 'number' && Number.isFinite(obj.turnCount)
           ? obj.turnCount
           : turns.length,
       turns,
@@ -455,12 +465,15 @@ function parseDiskSessionFile(file: DiskSessionFile): UpsertSessionRowInput | nu
   const meta = parsedMd.meta;
   const id = String(meta.id || path.posix.basename(file.relPath, '.md'));
   const agent = String(meta.agent || fallbackAgent);
+  const isDsh = agent.toLowerCase() === 'dsh';
+  const effectiveTurns = isDsh ? cleanDshTurns(parsedMd.turns) : parsedMd.turns;
   const createdAt = String(meta.created_at || '');
   const updatedAt = String(meta.updated_at || createdAt || '');
-  const turnCount =
-    typeof meta.turn_count === 'number' && Number.isFinite(meta.turn_count)
+  const turnCount = isDsh
+    ? effectiveTurns.length
+    : typeof meta.turn_count === 'number' && Number.isFinite(meta.turn_count)
       ? meta.turn_count
-      : parsedMd.turns.length;
+      : effectiveTurns.length;
 
   return {
     agent,
@@ -478,8 +491,8 @@ function parseDiskSessionFile(file: DiskSessionFile): UpsertSessionRowInput | nu
     source_hash: String(meta.source_hash || ''),
     file_mtime_ms: file.mtimeMs,
     file_size: file.size,
-    preview: buildSessionPreview(parsedMd.turns),
-    body_text: buildSessionBodyText(parsedMd.turns, parsedMd.artifacts),
+    preview: buildSessionPreview(effectiveTurns),
+    body_text: buildSessionBodyText(effectiveTurns, parsedMd.artifacts),
   };
 }
 
@@ -726,6 +739,8 @@ export class VaultDb implements Disposable {
     const resolvedVault = path.resolve(vaultDir);
     const force = Boolean(options.force);
     const diskFiles = walkSessionFiles(resolvedVault);
+    const currentSanitizerVer = this.getMeta(INDEX_SANITIZER_META_KEY);
+    const needsDshReindex = currentSanitizerVer !== INDEX_SANITIZER_VERSION;
 
     const existingByRelPath = new Map<
       string,
@@ -763,8 +778,10 @@ export class VaultDb implements Disposable {
     for (const file of diskFiles) {
       const existing = !force ? existingByRelPath.get(file.relPath) : undefined;
       // 增量快速路径：文件路径、修改时间戳与字节大小均未变时直接复用现有索引行
+      // 仅当索引清洗版本升级时对 DSH 缓存行重算 turn_count / preview / body_text
       if (
         existing &&
+        !(needsDshReindex && existing.agent.toLowerCase() === 'dsh') &&
         Math.abs(existing.mtimeMs - file.mtimeMs) < 0.001 &&
         existing.size === file.size
       ) {
@@ -807,7 +824,7 @@ export class VaultDb implements Disposable {
     }
 
     let removedCount = removedRowIds.length;
-    if (force || toUpsert.length > 0 || removedRowIds.length > 0) {
+    if (force || toUpsert.length > 0 || removedRowIds.length > 0 || needsDshReindex) {
       this.runInTransaction(() => {
         if (force) {
           const prevCountRow = this.db
@@ -826,6 +843,12 @@ export class VaultDb implements Disposable {
 
         for (const row of toUpsert) {
           this.upsertSessionRowInternal(row);
+        }
+
+        if (needsDshReindex) {
+          this.db
+            .prepare('INSERT OR REPLACE INTO kv_meta (key, value) VALUES (?, ?)')
+            .run(INDEX_SANITIZER_META_KEY, INDEX_SANITIZER_VERSION);
         }
       });
     }

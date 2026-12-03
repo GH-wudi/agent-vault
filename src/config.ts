@@ -77,6 +77,7 @@ export function defaultConfig(): SessionDockConfig {
       antigravity: {
         enabled: true,
         paths: ['~/.gemini/antigravity/brain', '~/.gemini/antigravity-ide/brain'],
+        includeSubagents: false,
       },
       dsh: {
         enabled: true,
@@ -134,7 +135,14 @@ function mergeAgentMaps(
         : prev
           ? [...prev.paths]
           : [];
-      merged[key] = { enabled, paths };
+      const includeSubagents =
+        typeof val.includeSubagents === 'boolean'
+          ? val.includeSubagents
+          : prev?.includeSubagents;
+      merged[key] =
+        includeSubagents !== undefined
+          ? { enabled, paths, includeSubagents }
+          : { enabled, paths };
     }
   }
   return merged;

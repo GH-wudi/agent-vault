@@ -517,4 +517,72 @@ describe('SessionDock HTTP Viewer Server & Offline UI (v0.2.0)', () => {
     const unknownRouteRes = await fetch(`${baseUrl}/api/unknown`);
     assert.equal(unknownRouteRes.status, 404);
   });
+
+  test('viewer API cleans un-sanitized legacy DSH JSON on disk during listing, search, full & resume_pack read', async () => {
+    const dshDir = path.join(fixture.vaultDir, 'sessions', 'dsh', '2026-11');
+    fs.mkdirSync(dshDir, { recursive: true });
+    const dirtyId = 'dirty-remote-dsh';
+    fs.writeFileSync(
+      path.join(dshDir, `${dirtyId}.json`),
+      JSON.stringify(
+        {
+          schemaVersion: 2,
+          id: dirtyId,
+          agent: 'dsh',
+          title: 'Dirty Remote DSH Viewer Test',
+          machine: 'REMOTE-HOME',
+          project: 'D:/Code/dsh-viewer-clean',
+          createdAt: '2026-11-29T12:00:00.000Z',
+          updatedAt: '2026-11-29T12:05:00.000Z',
+          sourceHash: 'oldhash000000',
+          turnCount: 6,
+          turns: [
+            { role: 'user', timestamp: '2026-11-29T12:00:00.000Z', text: '<system-reminder>\nSkill dump', tools: [] },
+            { role: 'user', timestamp: '2026-11-29T12:01:00.000Z', text: 'Real viewer question', tools: [] },
+            { role: 'user', timestamp: '2026-11-29T12:01:10.000Z', text: 'Current runtime context. Snapshot', tools: [] },
+            { role: 'assistant', timestamp: '2026-11-29T12:02:00.000Z', text: 'Thinking aloud before grep...', tools: ['grep'] },
+            { role: 'assistant', timestamp: '2026-11-29T12:03:00.000Z', text: '', tools: ['read'] },
+            { role: 'assistant', timestamp: '2026-11-29T12:05:00.000Z', text: '<think>hidden viewer thought</think>Clean viewer answer.', tools: [] },
+          ],
+          artifacts: [],
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+
+    const listRes = await fetch(`${baseUrl}/api/sessions?agent=dsh&projectExact=${encodeURIComponent('D:/Code/dsh-viewer-clean')}`);
+    assert.equal(listRes.status, 200);
+    const listData = (await listRes.json()) as {
+      sessions: Array<{ id: string; turn_count: number; preview: string }>;
+    };
+    assert.equal(listData.sessions.length, 1);
+    assert.equal(listData.sessions[0]!.turn_count, 2);
+    assert.equal(listData.sessions[0]!.preview, 'Real viewer question');
+
+    const fullRes = await fetch(`${baseUrl}/api/sessions/dsh/${dirtyId}?mode=full`);
+    assert.equal(fullRes.status, 200);
+    const fullData = (await fullRes.json()) as {
+      session: {
+        turn_count: number;
+        content: string;
+        turns: Array<{ role: string; text: string; tools: string[] }>;
+      };
+    };
+    assert.equal(fullData.session.turn_count, 2);
+    assert.equal(fullData.session.turns.length, 2);
+    assert.equal(fullData.session.turns[0]!.text, 'Real viewer question');
+    assert.equal(fullData.session.turns[1]!.text, 'Clean viewer answer.');
+    assert.deepEqual(fullData.session.turns[1]!.tools, ['grep', 'read']);
+    assert.doesNotMatch(fullData.session.content, /Thinking aloud before grep/);
+    assert.doesNotMatch(fullData.session.content, /hidden viewer thought/);
+    assert.doesNotMatch(fullData.session.content, /Skill dump/);
+
+    const resumeRes = await fetch(`${baseUrl}/api/sessions/dsh/${dirtyId}?mode=resume_pack`);
+    assert.equal(resumeRes.status, 200);
+    const resumeData = (await resumeRes.json()) as { session: { content: string } };
+    assert.doesNotMatch(resumeData.session.content, /Thinking aloud before grep/);
+    assert.match(resumeData.session.content, /Clean viewer answer\./);
+  });
 });

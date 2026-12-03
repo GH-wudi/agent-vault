@@ -4,7 +4,7 @@
  * 使用 Node 26 原生 `util.parseArgs({ allowPositionals: true, allowNegative: true, strict: true })`
  * 解析命令行参数，支持全部子命令：
  * - `init` / `export` / `sync` / `watch`
- * - `list` / `search` / `show` / `migrate-md`
+ * - `list` / `search` / `show` / `migrate-md` / `prune` / `clean-dsh`
  * - `serve` / `mcp` / `setup-mcp` / `dsh-relay` (`list | pack | unpack | clean`)
  *
  * 参数解析安全说明：
@@ -19,7 +19,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, type ParseArgsOptionsConfig } from 'node:util';
 import { collectAllSessions } from './adapters/registry.ts';
-import { loadConfig, resolveVaultDir } from './config.ts';
+import { expandHome, loadConfig, resolveVaultDir } from './config.ts';
 import { startMcpServer } from './mcp/server.ts';
 import { runSetupMcp } from './setup-mcp.ts';
 import type { ConfigOverrides, ReadSessionMode } from './types.ts';
@@ -32,8 +32,10 @@ import {
   unpackDshSession,
 } from './vault/dsh-relay.ts';
 import {
+  cleanDshSessionsInVault,
   listSessionsPaged,
   migrateLegacyMarkdown,
+  pruneSubagentNoise,
   readSession,
   searchSessionsPaged,
   writeSessionsToVault,
@@ -67,6 +69,7 @@ const CLI_OPTIONS = {
   message: { type: 'string' },
   debounce: { type: 'string' },
   'max-wait': { type: 'string' },
+  'log-file': { type: 'string' },
   'dsh-dir': { type: 'string' },
   workspace: { type: 'string' },
   passphrase: { type: 'string' },
@@ -80,6 +83,7 @@ const CLI_OPTIONS = {
   apply: { type: 'boolean' },
   force: { type: 'boolean' },
   all: { type: 'boolean' },
+  'dry-run': { type: 'boolean' },
   'remove-legacy': { type: 'boolean' },
   'use-path-node': { type: 'boolean' },
 } as const satisfies ParseArgsOptionsConfig;
@@ -187,6 +191,8 @@ export function formatHelpText(): string {
     '  search <query>          Full-text search sessions via SQLite FTS5 (全文检索会话)',
     '  show <id>               Show a session by ID or unique prefix (查看会话内容 / Resume Pack)',
     '  migrate-md              Convert legacy v0.1 Markdown sessions to canonical JSON v2 (迁移旧版 Markdown 会话)',
+    '  prune                   Remove zero-user-turn subagent/Swarm UUID noise sessions (清理子 Agent 噪音会话)',
+    '  clean-dsh               Strip thinking, narration & system injections from DSH vault files (清洗 DSH 存量思考过程)',
     '  serve                   Start local offline web workbench UI (启动本地离线 Web 工作台)',
     '  mcp                     Start official SDK stdio MCP server (启动标准 MCP 服务)',
     '  setup-mcp               Preview or apply Antigravity/Claude/Codex MCP & Hook config (配置 MCP 客户端)',
@@ -203,11 +209,13 @@ export function formatHelpText(): string {
     '  init:       --remote <url>',
     '  export:     --agents <a,b> --since <iso> --limit <n> --full --no-redact',
     '  sync:       --no-pull --no-export --push --full --agents <a,b> --message <msg>',
-    '  watch:      --debounce <sec> --max-wait <sec> --no-push --agents <a,b>',
+    '  watch:      --debounce <sec> --max-wait <sec> --log-file <path> --no-push --agents <a,b>',
     '  list:       --agent <name> --machine <name> --project <text> --since <iso> --limit <n> --offset <n>',
     '  search:     --agent <name> --machine <name> --project <text> --since <iso> --limit <n> --offset <n>',
     '  show:       --agent <name> --mode <resume_pack|compact|full|json> --max-chars <n>',
     '  migrate-md: --remove-legacy',
+    '  prune:      --agent <name|all> --dry-run',
+    '  clean-dsh:  --dry-run',
     '  serve:      --port <0-65535> --host <addr>',
     '  setup-mcp:  --apply --target <path> --use-path-node',
     '  dsh-relay:  list | pack <id> | unpack <id> | clean [id] [--all] [--passphrase <key>] [--dsh-dir <dir>] [--workspace <slug>] [--force]',
@@ -458,6 +466,8 @@ export async function runCli(
         getStringOption(values, 'max-wait'),
         '--max-wait',
       );
+      const rawLogFile = getStringOption(values, 'log-file');
+      const logFile = rawLogFile ? path.resolve(expandHome(rawLogFile)) : undefined;
       const pushOpt = getBooleanOption(values, 'push');
       const agents = parseAgentsList(getStringOption(values, 'agents'));
 
@@ -466,27 +476,29 @@ export async function runCli(
         maxWaitMs: maxWaitSec !== undefined ? maxWaitSec * 1000 : undefined,
         push: pushOpt,
         agents,
+        logFile,
         onEvent: (ev) => {
           if (jsonOutput) {
             writeLine(stdout, JSON.stringify(ev));
             return;
           }
+          const prefix = `[${ev.timestamp}] [session-dock watch]`;
           if (ev.type === 'started') {
             writeLine(
               stdout,
-              `[session-dock watch] Watching ${ev.watchedPaths?.length ?? 0} folder(s) for ${config.vaultDir} (push=${pushOpt ?? config.watch.push}). Press Ctrl+C to stop.`,
+              `${prefix} Watching ${ev.watchedPaths?.length ?? 0} folder(s) for ${config.vaultDir} (push=${pushOpt ?? config.watch.push}). Press Ctrl+C to stop.`,
             );
           } else if (ev.type === 'sync_complete' && ev.result) {
-            writeLine(stdout, `[session-dock watch] ${ev.result.summary}`);
+            writeLine(stdout, `${prefix} ${ev.result.summary}`);
             for (const w of ev.result.warnings) {
-              writeLine(stderr, `[session-dock watch] Warning: ${w}`);
+              writeLine(stderr, `${prefix} Warning: ${w}`);
             }
           } else if (ev.type === 'sync_error') {
-            writeLine(stderr, `[session-dock watch] Sync error: ${ev.error ?? 'unknown error'}`);
+            writeLine(stderr, `${prefix} Sync error: ${ev.error ?? 'unknown error'}`);
           } else if (ev.type === 'warning' && ev.message) {
-            writeLine(stderr, `[session-dock watch] Warning: ${ev.message}`);
+            writeLine(stderr, `${prefix} Warning: ${ev.message}`);
           } else if (ev.type === 'stopped') {
-            writeLine(stdout, '[session-dock watch] Stopped gracefully.');
+            writeLine(stdout, `${prefix} Stopped gracefully.`);
           }
         },
       });
@@ -649,6 +661,57 @@ export async function runCli(
         for (const errMsg of res.errors) {
           writeLine(stderr, `Error: ${errMsg}`);
         }
+      }
+      return 0;
+    }
+
+    case 'prune': {
+      const vaultDir = resolveVaultDir(overrides);
+      const agent = getStringOption(values, 'agent') || 'antigravity';
+      const dryRun = Boolean(getBooleanOption(values, 'dry-run'));
+      const res = pruneSubagentNoise(vaultDir, { agent, dryRun });
+      if (jsonOutput) {
+        writeLine(stdout, JSON.stringify({ vaultDir, agent, ...res }, null, 2));
+      } else if (dryRun) {
+        writeLine(
+          stdout,
+          `[dry-run] Found ${res.matched} subagent/noise session(s) across ${res.scanned} scanned file(s) for agent="${agent}" (pass without --dry-run to remove).`,
+        );
+        for (const rel of res.files) {
+          writeLine(stdout, `  - ${rel}`);
+        }
+      } else {
+        writeLine(
+          stdout,
+          `Pruned / 已清理: removed ${res.removed} of ${res.matched} matched noise session(s) across ${res.scanned} scanned file(s) for agent="${agent}".`,
+        );
+      }
+      return 0;
+    }
+
+    case 'clean-dsh': {
+      const vaultDir = resolveVaultDir(overrides);
+      const dryRun = Boolean(getBooleanOption(values, 'dry-run'));
+      const res = dryRun
+        ? cleanDshSessionsInVault(vaultDir, { dryRun: true })
+        : await withFileLock(path.join(vaultDir, '.local', 'sync.lock'), () =>
+            cleanDshSessionsInVault(vaultDir, { dryRun: false }),
+          );
+      if (jsonOutput) {
+        writeLine(stdout, JSON.stringify({ vaultDir, ...res }, null, 2));
+      } else if (dryRun) {
+        writeLine(
+          stdout,
+          `[dry-run] Matched ${res.matched} DSH session(s) across ${res.scanned} scanned file(s); turns: ${res.turnsBefore} -> ${res.turnsAfter} (pass without --dry-run to rewrite).`,
+        );
+        for (const rel of res.files) {
+          writeLine(stdout, `  - ${rel}`);
+        }
+      } else {
+        writeLine(
+          stdout,
+          `Cleaned DSH / 已清洗 DSH: updated ${res.cleaned} of ${res.matched} matched session(s) across ${res.scanned} scanned file(s); turns: ${res.turnsBefore} -> ${res.turnsAfter}.`,
+        );
       }
       return 0;
     }

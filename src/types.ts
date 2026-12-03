@@ -162,6 +162,11 @@ export interface ReadSessionResult {
 export interface AgentConfigEntry {
   enabled: boolean;
   paths: string[];
+  /**
+   * 是否采集不含任何用户输入（`role === 'user'`）的内部子代理 / Swarm Worker 会话记录。
+   * 默认为 `false`（仅采集真实用户发起的主对话，过滤系统内部子任务噪声）。
+   */
+  includeSubagents?: boolean;
 }
 
 /** Git / 同步后端配置 */

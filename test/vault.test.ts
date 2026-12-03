@@ -27,6 +27,7 @@ import {
 } from '../src/vault/dsh-relay.ts';
 import { GitBackend } from '../src/vault/git-backend.ts';
 import {
+  cleanDshSessionsInVault,
   exportVaultReadme,
   getSessionRelPath,
   getVaultFacets,
@@ -35,6 +36,8 @@ import {
   listSessionsPaged,
   loadIndex,
   migrateLegacyMarkdown,
+  normalizeSessionToCanonical,
+  pruneSubagentNoise,
   readSession,
   rebuildIndex,
   searchSessions,
@@ -1344,4 +1347,357 @@ test('projects & projectExact: listProjects grouping, gitBranch, Unassigned, FTS
   });
   assert.equal(exactSearch.total, 1);
   assert.equal(exactSearch.results[0]!.id, 'proj-app-v2-only');
+});
+
+test('store: Windows drive-letter normalization & pruneSubagentNoise (dryRun vs delete + SQLite sync)', (t) => {
+  const root = makeTempDir('av-prune-noise-');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  // 1) 验证 Windows 盘符大小写与斜杠统一规范化
+  const normA = normalizeSessionToCanonical({
+    id: 'drive-case-1',
+    agent: 'antigravity',
+    project: 'd:\\Code\\antigravity\\会话同步\\',
+    turns: [{ role: 'user', text: 'hello' }],
+  });
+  assert.equal(normA.project, 'D:/Code/antigravity/会话同步');
+
+  const normDriveOnly = normalizeSessionToCanonical({
+    id: 'drive-case-2',
+    agent: 'antigravity',
+    project: 'd:',
+    turns: [{ role: 'user', text: 'hello' }],
+  });
+  assert.equal(normDriveOnly.project, 'D:');
+
+  const vaultDir = path.join(root, 'vault');
+  const noiseUuid1 = '11111111-2222-3333-4444-555555555555';
+  const noiseUuid2 = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  const codexNoiseUuid = '99999999-8888-7777-6666-555555555555';
+
+  writeSessionsToVault(vaultDir, [
+    // Antigravity Swarm/子代理噪声 1：仅 assistant 轮次、标题为原始 UUID
+    {
+      id: noiseUuid1,
+      agent: 'antigravity',
+      title: noiseUuid1,
+      machine: 'PC-A',
+      project: 'd:/Code/unified-proj',
+      createdAt: '2026-12-01T10:00:00.000Z',
+      updatedAt: '2026-12-01T10:05:00.000Z',
+      turns: [{ role: 'assistant', timestamp: '2026-12-01T10:00:00.000Z', text: 'Worker output only.' }],
+    },
+    // Antigravity Swarm/子代理噪声 2：空轮次、仅产物、标题为 UUID
+    {
+      id: noiseUuid2,
+      agent: 'antigravity',
+      title: noiseUuid2,
+      machine: 'PC-A',
+      project: '',
+      createdAt: '2026-12-01T10:10:00.000Z',
+      updatedAt: '2026-12-01T10:10:00.000Z',
+      turns: [],
+      artifacts: [{ name: 'scratch.md', content: 'internal note' }],
+    },
+    // 真实人类会话（包含 user 轮次，且 lowercase 盘符会被规范为 D:/Code/unified-proj）
+    {
+      id: 'real-human-session-1',
+      agent: 'antigravity',
+      title: 'Fix Windows drive normalization',
+      machine: 'PC-A',
+      project: 'd:/Code/unified-proj',
+      createdAt: '2026-12-01T11:00:00.000Z',
+      updatedAt: '2026-12-01T11:10:00.000Z',
+      turns: [
+        { role: 'user', timestamp: '2026-12-01T11:00:00.000Z', text: 'Please unify drive casing.' },
+        { role: 'assistant', timestamp: '2026-12-01T11:10:00.000Z', text: 'Done!' },
+      ],
+    },
+    // 带显式人工标题的零 user 轮次会话：安全防误删，不应被 prune 清理
+    {
+      id: 'manual-import-1',
+      agent: 'antigravity',
+      title: 'Manual Notes Import',
+      machine: 'PC-A',
+      project: 'D:/Code/unified-proj',
+      createdAt: '2026-12-01T11:20:00.000Z',
+      updatedAt: '2026-12-01T11:20:00.000Z',
+      turns: [{ role: 'assistant', timestamp: '2026-12-01T11:20:00.000Z', text: 'Imported summary.' }],
+    },
+    // 其他 Agent 的零 user 轮次 UUID 会话：默认仅扫 antigravity 时不触碰，agent='all' 时可清理
+    {
+      id: codexNoiseUuid,
+      agent: 'codex',
+      title: codexNoiseUuid,
+      machine: 'PC-A',
+      project: 'D:/Code/unified-proj',
+      createdAt: '2026-12-01T11:30:00.000Z',
+      updatedAt: '2026-12-01T11:30:00.000Z',
+      turns: [],
+    },
+  ]);
+
+  // 验证 d:/Code/unified-proj 与 D:/Code/unified-proj 在 SQLite 项目分组中已合并为同一个分组
+  const groupedBefore = listProjects(vaultDir);
+  const unifiedGroups = groupedBefore.projects.filter((p) => p.project.toLowerCase().includes('unified-proj'));
+  assert.equal(unifiedGroups.length, 1);
+  assert.equal(unifiedGroups[0]!.project, 'D:/Code/unified-proj');
+  assert.equal(loadIndex(vaultDir).length, 5);
+
+  // 2) dryRun: true 仅预演匹配列表，不删文件也不改动索引
+  const dryRes = pruneSubagentNoise(vaultDir, { agent: 'antigravity', dryRun: true });
+  assert.equal(dryRes.scanned, 4);
+  assert.equal(dryRes.matched, 2);
+  assert.equal(dryRes.removed, 0);
+  assert.equal(dryRes.dryRun, true);
+  assert.equal(dryRes.files.length, 2);
+  assert.equal(loadIndex(vaultDir).length, 5);
+
+  // 3) dryRun: false 实际删除 2 条 Antigravity 噪声并刷新 SQLite
+  const pruneRes = pruneSubagentNoise(vaultDir, { agent: 'antigravity', dryRun: false });
+  assert.equal(pruneRes.scanned, 4);
+  assert.equal(pruneRes.matched, 2);
+  assert.equal(pruneRes.removed, 2);
+  assert.equal(pruneRes.dryRun, false);
+  for (const rel of pruneRes.files) {
+    assert.equal(fs.existsSync(path.join(vaultDir, ...rel.split('/'))), false);
+  }
+  const remaining = loadIndex(vaultDir);
+  assert.equal(remaining.length, 3);
+  assert.ok(remaining.some((r) => r.id === 'real-human-session-1'));
+  assert.ok(remaining.some((r) => r.id === 'manual-import-1'));
+  assert.ok(remaining.some((r) => r.id === codexNoiseUuid));
+
+  // 4) agent: 'all' 清理其余 Agent 的噪声会话
+  const pruneAll = pruneSubagentNoise(vaultDir, { agent: 'all', dryRun: false });
+  assert.equal(pruneAll.matched, 1);
+  assert.equal(pruneAll.removed, 1);
+  assert.equal(loadIndex(vaultDir).length, 2);
+});
+
+test('watch: UTF-8 ISO-timestamped logFile creation and maxLogBytes rotation to .1', async (t) => {
+  const root = makeTempDir('av-watch-log-');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const vaultDir = path.join(root, 'vault');
+  const claudeDir = path.join(root, 'claude-src');
+  fs.mkdirSync(claudeDir, { recursive: true });
+  await initVault(vaultDir, {
+    machine: 'LOG-PC',
+    configPath: path.join(root, 'cfg.json'),
+  });
+
+  const logFile = path.join(root, 'nested-logs', 'watch.log');
+  const rotatedLogFile = `${logFile}.1`;
+
+  const cfg = makeTestConfig(vaultDir, 'LOG-PC', {
+    antigravity: { enabled: false, paths: [] },
+    dsh: { enabled: false, paths: [] },
+    claude: { enabled: true, paths: [claudeDir] },
+    codex: { enabled: false, paths: [] },
+  });
+
+  const daemon = startWatchDaemon(cfg, {
+    debounceMs: 100,
+    maxWaitMs: 400,
+    push: false,
+    logFile,
+    // 单条日志约 120~175 字节；设 320 字节上限，使 started + 第1次 sync 写入后，第2次 sync 稳定触发一次轮转至 .1
+    maxLogBytes: 320,
+  });
+
+  try {
+    await daemon.triggerNow();
+    await daemon.triggerNow();
+  } finally {
+    await daemon.close();
+  }
+
+  assert.ok(fs.existsSync(logFile), 'watch.log should be created automatically with parent dir');
+  assert.ok(fs.existsSync(rotatedLogFile), 'watch.log.1 should exist after exceeding maxLogBytes');
+
+  const rawCurrent = fs.readFileSync(logFile);
+  const rawRotated = fs.readFileSync(rotatedLogFile);
+  // 确认纯 UTF-8 编码（无 UTF-16LE 空字节）
+  assert.equal(rawCurrent.includes(0x00), false);
+  assert.equal(rawRotated.includes(0x00), false);
+  assert.ok(rawCurrent.length <= 320);
+
+  const currentText = rawCurrent.toString('utf8');
+  const rotatedText = rawRotated.toString('utf8');
+
+  assert.match(rotatedText, /^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\] \[session-dock watch\]/m);
+  assert.match(rotatedText, /\[session-dock watch\] started /);
+  assert.match(rotatedText, /\[session-dock watch\] SessionDock sync complete/);
+  assert.match(currentText, /\[session-dock watch\] SessionDock sync complete/);
+  assert.match(currentText, /\[session-dock watch\] stopped/);
+});
+
+test('dsh sanitization: store readSession (all modes & legacy .md), SQLite FTS5 index & idempotent cleanDshSessionsInVault', (t) => {
+  const root = makeTempDir('av-clean-dsh-');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const vaultDir = path.join(root, 'vault');
+  const dshMonthDir = path.join(vaultDir, 'sessions', 'dsh', '2026-11');
+  fs.mkdirSync(dshMonthDir, { recursive: true });
+
+  // 直接落盘一份模拟从远端机器同步下来的未清洗历史 DSH JSON
+  const dirtyJsonPath = path.join(dshMonthDir, 'session-remote-dirty-001.json');
+  fs.writeFileSync(
+    dirtyJsonPath,
+    JSON.stringify(
+      {
+        schemaVersion: 2,
+        id: 'session-remote-dirty-001',
+        agent: 'dsh',
+        title: 'Remote Uncleaned DSH Session',
+        machine: 'Home-PC',
+        project: 'D:/Code/dsh-proj',
+        createdAt: '2026-11-20T09:00:00.000Z',
+        updatedAt: '2026-11-20T09:10:00.000Z',
+        sourceHash: 'legacyhash123456',
+        turnCount: 8,
+        turns: [
+          {
+            role: 'user',
+            timestamp: '2026-11-20T09:00:00.000Z',
+            text: 'The approval policy changed from "ask" to "never" (changed by the user).',
+            tools: [],
+          },
+          {
+            role: 'user',
+            timestamp: '2026-11-20T09:01:00.000Z',
+            text: 'How do I check WSL2 status?',
+            tools: [],
+          },
+          {
+            role: 'user',
+            timestamp: '2026-11-20T09:01:05.000Z',
+            text: '<system-reminder>\nSkill catalog dump should not appear',
+            tools: [],
+          },
+          {
+            role: 'user',
+            timestamp: '2026-11-20T09:01:10.000Z',
+            text: 'Time sampled while preparing turn 1, step 1: 2026-11-20T09:01:10+08:00',
+            tools: [],
+          },
+          {
+            role: 'assistant',
+            timestamp: '2026-11-20T09:02:00.000Z',
+            text: 'Let me inspect WSL with pwsh first.',
+            tools: ['pwsh'],
+          },
+          {
+            role: 'user',
+            timestamp: '2026-11-20T09:03:00.000Z',
+            text: 'Background subagent 12345678-90ab-cdef-1234-567890abcdef finished and will do no further work unless you send it more.',
+            tools: [],
+          },
+          {
+            role: 'assistant',
+            timestamp: '2026-11-20T09:04:00.000Z',
+            text: '',
+            tools: ['read'],
+          },
+          {
+            role: 'assistant',
+            timestamp: '2026-11-20T09:05:00.000Z',
+            text: '<think>secret internal thought process</think>\nRun `wsl --status` to inspect your setup.',
+            tools: [],
+          },
+        ],
+        artifacts: [],
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  );
+
+  // 同时落盘一份旧版 v0.1 Markdown DSH 文件（包含思考旁白与系统注入）
+  const legacyMdPath = path.join(vaultDir, 'sessions', 'dsh', '2026-10_legacy-dirty-dsh.md');
+  fs.writeFileSync(
+    legacyMdPath,
+    sessionToMarkdown({
+      id: 'legacy-dirty-dsh',
+      agent: 'dsh',
+      title: 'Legacy Dirty DSH MD',
+      machine: 'LAPTOP-OLD',
+      project: 'D:/Code/legacy-dsh',
+      createdAt: '2026-10-15T10:00:00.000Z',
+      updatedAt: '2026-10-15T10:05:00.000Z',
+      turns: [
+        { role: 'user', timestamp: '2026-10-15T10:00:00.000Z', text: 'Current runtime context. Snapshot', tools: [] },
+        { role: 'user', timestamp: '2026-10-15T10:01:00.000Z', text: 'Legacy real question?', tools: [] },
+        { role: 'assistant', timestamp: '2026-10-15T10:02:00.000Z', text: 'Intermediate narration before grep.', tools: ['grep'] },
+        { role: 'assistant', timestamp: '2026-10-15T10:03:00.000Z', text: '<think>md hidden</think>Legacy final answer.', tools: [] },
+      ],
+    }),
+    'utf8',
+  );
+
+  // 1) SQLite 索引应自动清洗 turn_count、preview 与 FTS5 body_text（即使磁盘尚未原地重写）
+  const indexed = listSessions(vaultDir, { agent: 'dsh' });
+  assert.equal(indexed.length, 2);
+  const remoteRow = indexed.find((r) => r.id === 'session-remote-dirty-001')!;
+  assert.equal(remoteRow.turn_count, 2);
+  assert.equal(remoteRow.preview, 'How do I check WSL2 status?');
+
+  const legacyRow = indexed.find((r) => r.id === 'legacy-dirty-dsh')!;
+  assert.equal(legacyRow.turn_count, 2);
+  assert.equal(legacyRow.preview, 'Legacy real question?');
+
+  // 思考过程与系统注入词不得进入 FTS5 全文检索；真实答复可命中
+  assert.equal(searchSessions(vaultDir, { query: 'secret internal thought process' }).length, 0);
+  assert.equal(searchSessions(vaultDir, { query: 'Skill catalog dump should not appear' }).length, 0);
+  assert.equal(searchSessions(vaultDir, { query: 'wsl --status' }).length, 1);
+
+  // 2) readSession 全部 4 种模式与 legacy .md full 模式均返回去思考后的干净内容
+  for (const mode of ['full', 'compact', 'resume_pack', 'json'] as const) {
+    const readRes = readSession(vaultDir, 'session-remote-dirty-001', { agent: 'dsh', mode });
+    assert.equal(readRes.session.turnCount, 2);
+    assert.equal(readRes.session.turns.length, 2);
+    assert.deepEqual(readRes.session.turns[1]!.tools, ['pwsh', 'read']);
+    assert.doesNotMatch(readRes.content, /secret internal thought process/);
+    assert.doesNotMatch(readRes.content, /Let me inspect WSL with pwsh first/);
+    assert.doesNotMatch(readRes.content, /Skill catalog dump/);
+    assert.match(readRes.content, /wsl --status/);
+  }
+  const legacyFull = readSession(vaultDir, 'legacy-dirty-dsh', { agent: 'dsh', mode: 'full' });
+  assert.doesNotMatch(legacyFull.content, /md hidden/);
+  assert.doesNotMatch(legacyFull.content, /Intermediate narration before grep/);
+  assert.match(legacyFull.content, /Legacy final answer\./);
+
+  // 3) cleanDshSessionsInVault: dryRun -> rewrite -> 二次运行完全幂等
+  const dry = cleanDshSessionsInVault(vaultDir, { dryRun: true });
+  assert.equal(dry.dryRun, true);
+  assert.equal(dry.scanned, 1);
+  assert.equal(dry.matched, 1);
+  assert.equal(dry.cleaned, 0);
+  assert.equal(dry.turnsBefore, 8);
+  assert.equal(dry.turnsAfter, 2);
+
+  const cleaned = cleanDshSessionsInVault(vaultDir, { dryRun: false });
+  assert.equal(cleaned.dryRun, false);
+  assert.equal(cleaned.matched, 1);
+  assert.equal(cleaned.cleaned, 1);
+  assert.equal(cleaned.turnsBefore, 8);
+  assert.equal(cleaned.turnsAfter, 2);
+
+  const onDisk = JSON.parse(fs.readFileSync(dirtyJsonPath, 'utf8')) as {
+    turnCount: number;
+    turns: Array<{ role: string; text: string; tools: string[] }>;
+  };
+  assert.equal(onDisk.turnCount, 2);
+  assert.equal(onDisk.turns[0]!.text, 'How do I check WSL2 status?');
+  assert.equal(onDisk.turns[1]!.text, 'Run `wsl --status` to inspect your setup.');
+  assert.deepEqual(onDisk.turns[1]!.tools, ['pwsh', 'read']);
+
+  const secondPass = cleanDshSessionsInVault(vaultDir, { dryRun: false });
+  assert.equal(secondPass.scanned, 1);
+  assert.equal(secondPass.matched, 0);
+  assert.equal(secondPass.cleaned, 0);
+  assert.equal(secondPass.turnsBefore, 2);
+  assert.equal(secondPass.turnsAfter, 2);
 });

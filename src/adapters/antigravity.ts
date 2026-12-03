@@ -9,14 +9,17 @@
  * 1. 引入 `flushPendingTools()`，在下一条用户输入前与文件末尾（EOF）正确落盘纯工具调用轮次，
  *    不再静默丢失无文字回复的 tool-only planner 轮次；
  * 2. 当 `USER_INPUT` 中缺失 `Active Workspaces:` / `Command Working Directory:` 时，
- *    自动从 `tool_calls` 参数（`Path` / `TargetFile` / `AbsolutePath` / `Cwd` / `DirectoryPath` / `SearchPath`）
+ *    自动从 `tool_calls` 参数（支持解包 Antigravity 双重 JSON 编码的字符串值及 `file:///` URI）
  *    推断项目目录（优先匹配磁盘上最近的 `.git` 祖先目录，其次计算绝对路径的公共父目录）；
- * 3. 基于 `transcript.jsonl` + 顶层 `.md` 产物联合指纹支持 `sourceCache` 增量跳过；
- * 4. 多路径同 ID 会话去重改用 `compareSessionFreshness`。
+ * 3. 默认跳过不含任何 `role === 'user'` 轮次的内部 Swarm Worker / Subagent 噪声会话
+ *    （可通过 `agentConfig.includeSubagents = true` 显式开启采集）；
+ * 4. 基于 `transcript.jsonl` + 顶层 `.md` 产物联合指纹支持 `sourceCache` 增量跳过；
+ * 5. 多路径同 ID 会话去重改用 `compareSessionFreshness`。
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type {
   AdapterCollectContext,
   AgentAdapter,
@@ -40,9 +43,23 @@ import {
 const EXCLUDED_TOP_ENTRIES = new Set(['.system_generated', '.user_uploaded', 'scratch']);
 
 /** 可能携带目录路径的 tool_calls 参数名（小写匹配） */
-const TOOL_DIR_KEYS = new Set(['cwd', 'directorypath', 'searchpath']);
+const TOOL_DIR_KEYS = new Set([
+  'cwd',
+  'directorypath',
+  'searchpath',
+  'targetdirectory',
+  'searchdirectory',
+  'projectpath',
+  'workspacepath',
+]);
 /** 可能携带文件或目录路径的 tool_calls 参数名（小写匹配） */
-const TOOL_FILE_KEYS = new Set(['path', 'targetfile', 'absolutepath']);
+const TOOL_FILE_KEYS = new Set([
+  'path',
+  'targetfile',
+  'absolutepath',
+  'filepath',
+  'absoluteuri',
+]);
 
 interface ToolPathCandidate {
   rawPath: string;
@@ -110,6 +127,48 @@ function parseToolCallArgs(tc: Record<string, unknown>): Record<string, unknown>
   return null;
 }
 
+/**
+ * 解包 Antigravity `transcript.jsonl` 中被双重 JSON 编码的 `tool_calls[].args` 字符串值。
+ * 例如：`args.Path === "\"d:\\\\Code\\\\antigravity\\\\会话同步\\\\package.json\""`
+ * 经解包后还原为 `d:\Code\antigravity\会话同步\package.json`。
+ */
+export function unwrapToolArgString(val: string): string {
+  const trimmed = val.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (typeof parsed === 'string') {
+        return parsed.trim();
+      }
+    } catch {
+      // 非合法 JSON 编码字符串时安全回退到原始去空白值
+    }
+  }
+  return trimmed;
+}
+
+/**
+ * 将 `file:///` URI 还原为本地文件系统路径（兼容 Windows `file:///d:/...` 与 POSIX `file:///home/...`，
+ * 并正确解码百分号编码的中文或空格路径）。
+ */
+function stripFileUri(val: string): string {
+  if (!/^file:\/\//i.test(val)) return val;
+  try {
+    return fileURLToPath(val);
+  } catch {
+    // 在 Windows 上解析 POSIX 样式 `file:///home/user/...` 时 `fileURLToPath` 会报错，手动安全剥离
+    let stripped = val.replace(/^file:\/\//i, '');
+    if (/^\/[A-Za-z]:[\\/]/.test(stripped)) {
+      stripped = stripped.slice(1);
+    }
+    try {
+      return decodeURIComponent(stripped);
+    } catch {
+      return stripped;
+    }
+  }
+}
+
 function collectToolPathCandidates(
   toolCalls: unknown,
   out: ToolPathCandidate[],
@@ -122,14 +181,17 @@ function collectToolPathCandidates(
     for (const [key, val] of Object.entries(args)) {
       if (typeof val !== 'string' || !val.trim()) continue;
       const lowerKey = key.toLowerCase();
-      if (TOOL_DIR_KEYS.has(lowerKey)) {
-        if (isAbsoluteFileSystemPath(val)) {
-          out.push({ rawPath: val.trim(), isDirHint: true });
-        }
-      } else if (TOOL_FILE_KEYS.has(lowerKey)) {
-        if (isAbsoluteFileSystemPath(val)) {
-          out.push({ rawPath: val.trim(), isDirHint: false });
-        }
+      const isDirKey = TOOL_DIR_KEYS.has(lowerKey);
+      const isFileKey = TOOL_FILE_KEYS.has(lowerKey);
+      if (!isDirKey && !isFileKey) continue;
+
+      let candidatePath = unwrapToolArgString(val);
+      if (lowerKey === 'absoluteuri' || /^file:\/\//i.test(candidatePath)) {
+        candidatePath = stripFileUri(candidatePath);
+      }
+
+      if (isAbsoluteFileSystemPath(candidatePath)) {
+        out.push({ rawPath: candidatePath, isDirHint: isDirKey });
       }
     }
   }
@@ -354,7 +416,11 @@ function parseAntigravitySessionDir(
   sessionId: string,
   transcriptPath: string,
   artifactPaths: readonly string[],
-  { machine, warnings }: { machine: string; warnings: string[] },
+  {
+    machine,
+    warnings,
+    includeSubagents = false,
+  }: { machine: string; warnings: string[]; includeSubagents?: boolean },
 ): AdapterSessionRecord | null {
   const raw = fs.readFileSync(transcriptPath, 'utf8');
   const items = parseJsonlLines(raw, transcriptPath, warnings);
@@ -453,6 +519,12 @@ function parseAntigravitySessionDir(
   // 文件末尾若仍有未配对文本的工具调用（例如任务在工具执行后中断），保留为工具轮次
   flushPendingTools();
 
+  // 默认跳过不含任何真实用户输入（`role === 'user'`）的内部 Swarm Worker / Subagent 噪声日志
+  const hasUserTurn = turns.some((t) => t.role === 'user');
+  if (!includeSubagents && !hasUserTurn) {
+    return null;
+  }
+
   const artifacts = readTopLevelArtifacts(artifactPaths, warnings);
   if (turns.length === 0 && artifacts.length === 0) {
     return null;
@@ -499,6 +571,7 @@ export const antigravityAdapter = {
     const machine = context.machine ?? '';
     const warnings = context.warnings ?? [];
     const { sourceCache, fullRescan = false, onSkippedUnchanged } = context;
+    const includeSubagents = agentConfig?.includeSubagents === true;
 
     const roots = resolveAgentPaths(agentConfig, antigravityAdapter.defaultPaths);
     const byId = new Map<string, AdapterSessionRecord>();
@@ -543,7 +616,7 @@ export const antigravityAdapter = {
             entry.name,
             transcriptPath,
             artifactPaths,
-            { machine, warnings },
+            { machine, warnings, includeSubagents },
           );
           if (!session) continue;
 

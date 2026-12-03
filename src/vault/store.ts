@@ -10,7 +10,9 @@
  * 3. 写入后直接 `upsertSessionRow` 更新本地 SQLite + FTS5，无需全盘重扫，也不再生成
  *    纳入 Git 的 `index.json` / `README.md`；
  * 4. 完整兼容读取与迁移旧版 v0.1 `.md` 会话文件；提供 `listProjects()` 项目分组聚合、
- *    `projectExact` 精确筛选以及带跨 Agent 撞名保护与防路径穿越校验的 `readSession()`。
+ *    `projectExact` 精确筛选、带跨 Agent 撞名保护与防路径穿越校验的 `readSession()`；
+ * 5. 在规范化、读取与存量批量清洗 (`cleanDshSessionsInVault`) 中移除 DSH 思考过程与系统注入消息，
+ *    并提供 `pruneSubagentNoise()` 清理内部子代理 / Swarm Worker 无用户输入噪声会话。
  */
 
 import crypto from 'node:crypto';
@@ -31,6 +33,7 @@ import type {
   WriteSessionsResult,
 } from '../types.ts';
 import { assertInsideBase, atomicWriteFileSync } from '../utils/fs.ts';
+import { areTurnsEqual, cleanDshTurns } from '../utils/dsh-clean.ts';
 import {
   buildCompactContent,
   buildResumePack,
@@ -112,6 +115,42 @@ export interface MigrateLegacyResult {
   errors: string[];
 }
 
+/** `pruneSubagentNoise()` 可选项 */
+export interface PruneSubagentNoiseOptions {
+  /** 要扫描的 Agent 名称（默认 `'antigravity'`；传 `'all'` 或 `'*'` 扫描全部 Agent） */
+  agent?: string;
+  /** 是否仅预演匹配列表而不删除磁盘文件（默认 `false`） */
+  dryRun?: boolean;
+}
+
+/** `pruneSubagentNoise()` 返回统计 */
+export interface PruneSubagentNoiseResult {
+  scanned: number;
+  matched: number;
+  removed: number;
+  dryRun: boolean;
+  files: string[];
+}
+
+/** `cleanDshSessionsInVault()` 可选项 */
+export interface CleanDshSessionsOptions {
+  /** 是否仅预演清洗结果而不覆写磁盘文件或更新 SQLite 索引（默认 `false`） */
+  dryRun?: boolean;
+}
+
+/** `cleanDshSessionsInVault()` 返回统计 */
+export interface CleanDshSessionsResult {
+  scanned: number;
+  matched: number;
+  cleaned: number;
+  turnsBefore: number;
+  turnsAfter: number;
+  dryRun: boolean;
+  files: string[];
+}
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 const EMPTY_FACETS: VaultFacets = {
   agents: [],
   machines: [],
@@ -159,6 +198,25 @@ function escapeTableCell(text: string): string {
     .replace(/\|/g, '\\|')
     .replace(/\[/g, '\\[')
     .replace(/\]/g, '\\]');
+}
+
+/**
+ * 规范化会话项目路径：压缩换行、统一正斜杠、去除非根目录尾斜杠，并将 Windows 小写盘符
+ * 统一转为大写（如 `d:/Code/foo` -> `D:/Code/foo`、`d:` -> `D:`），防止跨 Agent 因盘符大小写分裂分组。
+ */
+function normalizeVaultProjectPath(raw: string): string {
+  let out = raw.replace(/\r?\n+/g, ' ').trim();
+  if (!out) return '';
+  if (/^[a-zA-Z]:/.test(out) || out.includes('\\')) {
+    out = out.replace(/\\/g, '/');
+  }
+  if (/^[a-z]:(?:\/|$)/.test(out)) {
+    out = `${out[0]!.toUpperCase()}${out.slice(1)}`;
+  }
+  if (out.length > 1 && !/^[A-Za-z]:\/$/.test(out)) {
+    out = out.replace(/\/+$/, '');
+  }
+  return out;
 }
 
 /**
@@ -277,7 +335,7 @@ export function normalizeSessionToCanonical(
   const rawTitle = maybeRedact(session.title || id || 'Untitled Session');
   const title = rawTitle.replace(/\r?\n+/g, ' ').trim() || id || 'Untitled Session';
   const machine = String(session.machine ?? '').trim();
-  const project = maybeRedact(session.project ?? '').replace(/\r?\n+/g, ' ').trim();
+  const project = normalizeVaultProjectPath(maybeRedact(session.project ?? ''));
 
   const rawCreated =
     session.createdAt ?? ('created_at' in session ? session.created_at : undefined);
@@ -300,7 +358,7 @@ export function normalizeSessionToCanonical(
         }
       : undefined;
 
-  const turns: SessionTurn[] = Array.isArray(session.turns)
+  const rawTurns: SessionTurn[] = Array.isArray(session.turns)
     ? session.turns.map((turn) => ({
         role: turn.role === 'assistant' ? 'assistant' : 'user',
         timestamp: normalizeIsoTimestamp(turn.timestamp),
@@ -310,6 +368,11 @@ export function normalizeSessionToCanonical(
           : [],
       }))
     : [];
+
+  // 针对 DSH 会话在落盘规范化与读取展示时统一移除思考过程、中间旁白与系统注入消息
+  const isDsh = agent.toLowerCase() === 'dsh';
+  const turns: SessionTurn[] = isDsh ? cleanDshTurns(rawTurns) : rawTurns;
+  const dshTurnsChanged = isDsh && !areTurnsEqual(rawTurns, turns);
 
   const artifacts: SessionArtifact[] = Array.isArray(session.artifacts)
     ? session.artifacts
@@ -322,8 +385,9 @@ export function normalizeSessionToCanonical(
         }))
     : [];
 
-  const explicitHash =
-    session.sourceHash || ('source_hash' in session ? session.source_hash : '') || '';
+  const explicitHash = !dshTurnsChanged
+    ? session.sourceHash || ('source_hash' in session ? session.source_hash : '') || ''
+    : '';
   const sourceHash =
     explicitHash ||
     computeSourceHash({
@@ -453,11 +517,12 @@ export function writeSessionsToVault(
           path.join(resolvedVault, ...existing.relPath.split('/')),
         );
 
-        // 若哈希一致且时间未前进，视为未变更
+        // 若哈希、项目路径均一致且时间未前进，视为未变更
         if (
           canonical.sourceHash &&
           existing.source_hash &&
           existing.source_hash === canonical.sourceHash &&
+          existing.project === canonical.project &&
           (!Number.isFinite(incomingMs) || !Number.isFinite(existingMs) || incomingMs <= existingMs)
         ) {
           unchanged += 1;
@@ -802,7 +867,11 @@ export function readSession(
   if (mode === 'json') {
     content = `${JSON.stringify(session, null, 2)}\n`;
   } else if (mode === 'full') {
-    content = isLegacyMd ? raw : sessionToMarkdown(session, { redact: false });
+    // DSH 旧版 .md 也按清洗后的 Markdown 重新渲染，确保不泄露原始思考过程
+    content =
+      isLegacyMd && session.agent.toLowerCase() !== 'dsh'
+        ? raw
+        : sessionToMarkdown(session, { redact: false });
   } else if (mode === 'resume_pack') {
     content = buildResumePack(session, { maxChars: effectiveMaxChars });
   } else {
@@ -1003,4 +1072,243 @@ export function exportVaultReadme(vaultDir: string): { readmePath: string; count
   const readmePath = path.join(resolvedVault, 'README.md');
   atomicWriteFileSync(readmePath, `${lines.join('\n')}\n`, 'utf8');
   return { readmePath, count: entries.length };
+}
+
+/**
+ * 判断一条已落盘的会话 JSON 是否为内部子代理 / Swarm Worker 噪声会话：
+ * 必须同时满足：
+ * 1. 不包含任何 `role === 'user'` 的人类提问轮次；
+ * 2. 标题为空、等于原始 ID、为 UUID 或 `'Untitled Session'`（防止误删任何人工命名会话）。
+ */
+function isSubagentNoiseSession(obj: Record<string, unknown>): boolean {
+  const turns = Array.isArray(obj.turns) ? obj.turns : [];
+  const hasUserTurn = turns.some(
+    (t) => Boolean(t && typeof t === 'object' && (t as { role?: unknown }).role === 'user'),
+  );
+  if (hasUserTurn) {
+    return false;
+  }
+  const id = String(obj.id ?? '').trim();
+  const title = String(obj.title ?? '').trim();
+  return !title || title === id || UUID_PATTERN.test(title) || title === 'Untitled Session';
+}
+
+/**
+ * 深度优先遍历目录收集所有非隐藏 `.json` 会话文件路径（按字典序稳定排序）。
+ */
+function collectJsonFilesSorted(scanRoot: string): string[] {
+  const jsonFiles: string[] = [];
+  const stack: string[] = [scanRoot];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue;
+      const fullPath = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(fullPath);
+      } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.json')) {
+        jsonFiles.push(fullPath);
+      }
+    }
+  }
+  jsonFiles.sort();
+  return jsonFiles;
+}
+
+/**
+ * 清理 Vault 中由内部子代理 / Swarm Worker 产生的零用户轮次噪声 JSON 会话，并刷新本地 SQLite 索引。
+ *
+ * - 默认仅扫描 `sessions/antigravity/`；传入 `{ agent: 'all' }` 时扫描全部 Agent 目录；
+ * - 传入 `{ dryRun: true }` 时仅返回匹配清单而不修改磁盘文件或打开 SQLite。
+ */
+export function pruneSubagentNoise(
+  vaultDir: string,
+  options: PruneSubagentNoiseOptions = {},
+): PruneSubagentNoiseResult {
+  const resolvedVault = path.resolve(vaultDir);
+  const dryRun = Boolean(options.dryRun);
+  const rawAgent = String(options.agent ?? 'antigravity').trim() || 'antigravity';
+  const sessionsRoot = path.join(resolvedVault, 'sessions');
+
+  const result: PruneSubagentNoiseResult = {
+    scanned: 0,
+    matched: 0,
+    removed: 0,
+    dryRun,
+    files: [],
+  };
+
+  if (!fs.existsSync(sessionsRoot)) {
+    return result;
+  }
+
+  let scanRoot: string;
+  if (rawAgent.toLowerCase() === 'all' || rawAgent === '*') {
+    scanRoot = sessionsRoot;
+  } else {
+    scanRoot = assertInsideBase(sessionsRoot, path.join(sessionsRoot, sanitizeId(rawAgent)));
+    if (!fs.existsSync(scanRoot)) {
+      return result;
+    }
+  }
+
+  const jsonFiles = collectJsonFilesSorted(scanRoot);
+  result.scanned = jsonFiles.length;
+
+  const matchedAbsPaths: string[] = [];
+  for (const filePath of jsonFiles) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      continue;
+    }
+    if (isSubagentNoiseSession(parsed as Record<string, unknown>)) {
+      const safeAbs = assertInsideBase(resolvedVault, filePath);
+      const relPath = path.relative(resolvedVault, safeAbs).replace(/\\/g, '/');
+      matchedAbsPaths.push(safeAbs);
+      result.files.push(relPath);
+    }
+  }
+
+  result.matched = matchedAbsPaths.length;
+  if (dryRun || matchedAbsPaths.length === 0) {
+    return result;
+  }
+
+  for (const absPath of matchedAbsPaths) {
+    fs.rmSync(absPath, { force: true });
+    result.removed += 1;
+  }
+
+  // 删除磁盘噪声文件后立即刷新本地 SQLite 索引并确定性关闭连接，避免 Windows EBUSY
+  if (fs.existsSync(getVaultDbPath(resolvedVault))) {
+    withVaultDb(resolvedVault, (db) => {
+      db.syncFromDisk(resolvedVault);
+    });
+  }
+
+  return result;
+}
+
+/**
+ * 批量原地清洗 Vault 中已归档的 `sessions/dsh/*.json` 会话文件（包括无法从本机重采集的他机历史记录）：
+ * - 移除 DSH 思考标签、工具调用前中间思考旁白、系统注入 `user` 消息及空白 tool-only 占位卡片；
+ * - 若文件本已纯净且 `turnCount` 吻合则完全跳过，保证多次执行 100% 幂等；
+ * - 实际写入后自动增量刷新本地 SQLite + FTS5 索引（仅当数据库已存在时）。
+ */
+export function cleanDshSessionsInVault(
+  vaultDir: string,
+  options: CleanDshSessionsOptions = {},
+): CleanDshSessionsResult {
+  const resolvedVault = path.resolve(vaultDir);
+  const dryRun = Boolean(options.dryRun);
+  const sessionsRoot = path.join(resolvedVault, 'sessions');
+
+  const result: CleanDshSessionsResult = {
+    scanned: 0,
+    matched: 0,
+    cleaned: 0,
+    turnsBefore: 0,
+    turnsAfter: 0,
+    dryRun,
+    files: [],
+  };
+
+  if (!fs.existsSync(sessionsRoot)) {
+    return result;
+  }
+
+  const dshRoot = assertInsideBase(sessionsRoot, path.join(sessionsRoot, 'dsh'));
+  if (!fs.existsSync(dshRoot)) {
+    return result;
+  }
+
+  const jsonFiles = collectJsonFilesSorted(dshRoot);
+  result.scanned = jsonFiles.length;
+
+  const updates: Array<{ absPath: string; relPath: string; serialized: string }> = [];
+
+  for (const filePath of jsonFiles) {
+    const safeAbs = assertInsideBase(resolvedVault, filePath);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(fs.readFileSync(safeAbs, 'utf8'));
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      continue;
+    }
+
+    const obj = parsed as Partial<CanonicalSession> & Record<string, unknown>;
+    const id =
+      typeof obj.id === 'string' && obj.id.trim()
+        ? obj.id.trim()
+        : path.basename(safeAbs, '.json');
+
+    const rawTurns: SessionTurn[] = Array.isArray(obj.turns)
+      ? obj.turns.map((turn) => ({
+          role: turn?.role === 'assistant' ? 'assistant' : 'user',
+          timestamp: normalizeIsoTimestamp(turn?.timestamp),
+          text: String(turn?.text ?? '').replace(/\r\n/g, '\n').trim(),
+          tools: Array.isArray(turn?.tools)
+            ? [...new Set(turn.tools.map((item) => String(item).trim()).filter(Boolean))]
+            : [],
+        }))
+      : [];
+
+    const canonical = normalizeSessionToCanonical(
+      {
+        ...obj,
+        id,
+        agent: 'dsh',
+      },
+      { redact: false },
+    );
+
+    result.turnsBefore += rawTurns.length;
+    result.turnsAfter += canonical.turns.length;
+
+    const needsRewrite =
+      !areTurnsEqual(rawTurns, canonical.turns) || obj.turnCount !== canonical.turnCount;
+    if (!needsRewrite) {
+      continue;
+    }
+
+    const relPath = path.relative(resolvedVault, safeAbs).replace(/\\/g, '/');
+    result.files.push(relPath);
+    updates.push({
+      absPath: safeAbs,
+      relPath,
+      serialized: `${JSON.stringify(canonical, null, 2)}\n`,
+    });
+  }
+
+  result.matched = updates.length;
+  if (dryRun || updates.length === 0) {
+    return result;
+  }
+
+  for (const item of updates) {
+    atomicWriteFileSync(item.absPath, item.serialized, 'utf8');
+    result.cleaned += 1;
+  }
+
+  if (fs.existsSync(getVaultDbPath(resolvedVault))) {
+    withVaultDb(resolvedVault, (db) => {
+      db.syncFromDisk(resolvedVault);
+    });
+  }
+
+  return result;
 }

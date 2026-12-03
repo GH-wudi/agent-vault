@@ -146,15 +146,17 @@ node .\bin\session-dock.ts sync --push
    # 前台运行文件监听，默认防抖 60 秒并自动 push
    node .\bin\session-dock.ts watch
 
-   # 自定义防抖时间（秒）或仅本地同步不推送
-   node .\bin\session-dock.ts watch --debounce 90 --no-push
+   # 自定义防抖时间（秒）、UTF-8 自动轮转日志文件或仅本地同步不推送
+   node .\bin\session-dock.ts watch --debounce 90 --log-file "$HOME\.session-dock\watch.log" --no-push
    ```
-2. **Windows 登录自动启动 (`scripts/install-autostart.ps1`)**：
+2. **Windows 登录自动启动 + 15 分钟保活 (`scripts/install-autostart.ps1`)**：
    ```powershell
-   # 注册当前用户的 Windows 计划任务 SessionDockWatch（隐藏窗口运行，日志输出至 ~\.session-dock\watch.log）
+   # 注册当前用户的 Windows 计划任务 SessionDockWatch（AtLogOn + 每 15 分钟保活双触发器，
+   # 通过 --log-file 原生写入 UTF-8 自动轮转日志至 ~\.session-dock\watch.log，并默认立即启动）
    .\scripts\install-autostart.ps1 -Install
 
-   # 查看任务状态 / 卸载自启任务
+   # 仅注册不立即启动 / 查看任务状态 / 卸载自启任务
+   .\scripts\install-autostart.ps1 -Install -NoStart
    .\scripts\install-autostart.ps1 -Status
    .\scripts\install-autostart.ps1 -Uninstall
    ```
@@ -250,8 +252,14 @@ node .\bin\session-dock.ts export [--agents antigravity,dsh,claude,codex] [--sin
 # 完整双向同步（拉取 -> 导出 -> SQLite 索引 -> 提交 -> 可选推送）
 node .\bin\session-dock.ts sync [--no-pull] [--no-export] [--push] [--full] [--agents <a,b>] [--message <msg>]
 
-# 后台文件监听自动同步
-node .\bin\session-dock.ts watch [--debounce <sec>] [--no-push] [--agents <a,b>]
+# 后台文件监听自动同步（支持 UTF-8 自动轮转日志文件）
+node .\bin\session-dock.ts watch [--debounce <sec>] [--log-file <path>] [--no-push] [--agents <a,b>]
+
+# 清理无用户输入轮次的内部子 Agent / Swarm UUID 噪音会话
+node .\bin\session-dock.ts prune [--agent antigravity|all] [--dry-run] [--json]
+
+# 清洗存量 DSH 会话中的思考过程、中间旁白与系统注入消息
+node .\bin\session-dock.ts clean-dsh [--dry-run] [--json]
 
 # 列出与全文检索会话
 node .\bin\session-dock.ts list [--agent dsh] [--machine PC-A] [--project <text>] [--since <iso>] [--limit 30] [--offset 0]

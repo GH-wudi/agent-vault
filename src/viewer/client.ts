@@ -7,7 +7,8 @@
  * 2. Dark / Light 双主题切换（持久化至 `localStorage`）；
  * 3. 基于 marked + highlight.js（14 种常用语言）+ DOMPurify 安全渲染 GFM Markdown、代码高亮与一键 Copy；
  * 4. 居中阅读容器、Project 面包屑 + Git 分支/提交徽章、可折叠工具徽章、支持 Copy 与 Markdown/Raw 切换的 Artifacts；
- * 5. 以 `${agent}::${id}` 标识选中态与 50 条 LRU 缓存，全链路 `AbortController` + 请求序号防异步竞态。
+ * 5. 以 `${agent}::${id}` 标识选中态与 50 条 LRU 缓存，全链路 `AbortController` + 请求序号防异步竞态；
+ * 6. 对 DSH 会话在前端渲染前通过 `cleanDshTurns()` 做纵深清洗防御，确保不展示思考过程与系统注入。
  */
 
 import DOMPurify from 'dompurify';
@@ -27,6 +28,7 @@ import typescript from 'highlight.js/lib/languages/typescript';
 import xml from 'highlight.js/lib/languages/xml';
 import yaml from 'highlight.js/lib/languages/yaml';
 import { Marked } from 'marked';
+import { cleanDshTurns } from '../utils/dsh-clean.ts';
 
 // 按需注册 14 种高频编程语言，控制离线包体大小同时覆盖主流开发场景
 hljs.registerLanguage('javascript', javascript);
@@ -1417,6 +1419,11 @@ function renderDetail(session: SessionDetail | null): void {
   titleRow.appendChild(actions);
   header.appendChild(titleRow);
 
+  const rawTurns = Array.isArray(session.turns) ? session.turns : [];
+  const isDshSession = (session.agent || '').toLowerCase() === 'dsh';
+  // 前端纵深防御：渲染 DSH 会话时再次过滤思考过程、中间旁白与系统注入消息
+  const displayTurns = isDshSession ? cleanDshTurns(rawTurns) : rawTurns;
+
   const metaRow = document.createElement('div');
   metaRow.className = 'detail-meta';
 
@@ -1427,7 +1434,7 @@ function renderDetail(session: SessionDetail | null): void {
 
   const metaItems = [
     `PC: ${session.machine || 'unknown'}`,
-    `Turns: ${session.turn_count ?? session.turns?.length ?? 0}`,
+    `Turns: ${isDshSession ? displayTurns.length : (session.turn_count ?? displayTurns.length)}`,
     `Updated: ${formatFullDate(session.updated_at)}`,
   ];
   if (session.model) {
@@ -1497,7 +1504,7 @@ function renderDetail(session: SessionDetail | null): void {
 
     const turnsWrap = document.createElement('section');
     turnsWrap.className = 'turns';
-    const turns = Array.isArray(session.turns) ? session.turns : [];
+    const turns = displayTurns;
 
     if (turns.length === 0) {
       const pre = document.createElement('pre');

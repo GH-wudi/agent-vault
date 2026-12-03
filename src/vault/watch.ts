@@ -5,6 +5,7 @@
  * - 通过 `debounceMs` 合并连续高频写入（如 AI 流式输出 JSONL）；
  * - 通过 `maxWaitMs` 防止持续活跃会话无限推迟同步；
  * - 每次触发均调用带跨进程文件锁的 `syncVault()`，保障与 CLI / MCP / Web Viewer 并发安全；
+ * - 可选 UTF-8 带 ISO 时间戳的轮转日志（`logFile` + `maxLogBytes`，超出上限自动轮转至 `${logFile}.1`）；
  * - 提供 `triggerNow()` 主动立即同步与 `close()` 优雅停止并等待在途同步完成。
  */
 
@@ -14,6 +15,9 @@ import { watch as chokidarWatch, type FSWatcher } from 'chokidar';
 import { defaultConfig, expandHome, loadConfig } from '../config.ts';
 import type { SessionDockConfig, SyncResult } from '../types.ts';
 import { syncVault } from './sync.ts';
+
+/** 默认单份 watch 日志最大字节数（5 MiB），超过后自动轮转至 `<logFile>.1` */
+const DEFAULT_MAX_LOG_BYTES = 5 * 1024 * 1024;
 
 /** `startWatchDaemon()` 可选项 */
 export interface WatchDaemonOptions {
@@ -25,6 +29,10 @@ export interface WatchDaemonOptions {
   push?: boolean;
   /** 可选限定监听与导出的 Agent 列表 */
   agents?: string[];
+  /** 可选 UTF-8 日志文件路径（自动创建父目录并支持按大小轮转） */
+  logFile?: string;
+  /** 单个日志文件触发轮转的字节上限，默认 `5 * 1024 * 1024` (5 MiB) */
+  maxLogBytes?: number;
   /** 可选生命周期事件回调，供 CLI 日志输出或测试观测 */
   onEvent?: (event: WatchDaemonEvent) => void;
 }
@@ -135,6 +143,74 @@ function shouldIgnoreWatchPath(filePath: string): boolean {
 }
 
 /**
+ * 将守护进程关键生命周期事件格式化为带 ISO 时间戳的单行日志文本；
+ * 高频 `change` / `sync_start` 事件不落盘，避免日志噪音膨胀。
+ */
+function formatWatchLogLine(
+  ev: WatchDaemonEvent,
+  meta: { debounceMs: number; maxWaitMs: number; push: boolean },
+): string | null {
+  const prefix = `[${ev.timestamp}] [session-dock watch]`;
+  switch (ev.type) {
+    case 'started': {
+      const count = ev.watchedPaths?.length ?? 0;
+      return `${prefix} started (watching ${count} path(s), debounce=${meta.debounceMs}ms, maxWait=${meta.maxWaitMs}ms, push=${meta.push})`;
+    }
+    case 'sync_complete':
+      return `${prefix} ${ev.result?.summary || 'sync complete'}`;
+    case 'sync_error':
+      return `${prefix} sync error: ${ev.error || 'unknown error'}`;
+    case 'warning':
+      return `${prefix} warning: ${ev.message || ''}`;
+    case 'stopped':
+      return `${prefix} stopped`;
+    default:
+      return null;
+  }
+}
+
+/**
+ * 以 UTF-8 追加写入一行 watch 日志；当现有日志大小达到或写入后将超过 `maxBytes` 时，
+ * 自动将当前日志轮转覆盖为 `${logFilePath}.1` 并开启新文件。
+ */
+function appendRotatingUtf8Log(logFilePath: string, line: string, maxBytes: number): void {
+  try {
+    fs.mkdirSync(path.dirname(logFilePath), { recursive: true });
+    const entry = `${line}\n`;
+    const incomingBytes = Buffer.byteLength(entry, 'utf8');
+
+    let currentSize = 0;
+    try {
+      currentSize = fs.statSync(logFilePath).size;
+    } catch {
+      currentSize = 0;
+    }
+
+    if (currentSize > 0 && (currentSize >= maxBytes || currentSize + incomingBytes > maxBytes)) {
+      const rotatedPath = `${logFilePath}.1`;
+      try {
+        if (fs.existsSync(rotatedPath)) {
+          fs.rmSync(rotatedPath, { force: true });
+        }
+        fs.renameSync(logFilePath, rotatedPath);
+      } catch {
+        // Windows 偶发只读/句柄竞争时回退为复制 + 截断，保证不丢日志也不抛异常
+        try {
+          fs.copyFileSync(logFilePath, rotatedPath);
+          fs.truncateSync(logFilePath, 0);
+        } catch {
+          // 忽略轮转失败，继续追加
+        }
+      }
+    }
+
+    fs.appendFileSync(logFilePath, entry, 'utf8');
+  } catch {
+    // 写日志失败不应中断后台监听守护进程
+  }
+}
+
+/**
  * 启动基于 `chokidar` 的后台监听守护进程：
  * 监听本地各 Agent 会话目录变化，合并防抖并在上限 `maxWaitMs` 内自动执行加锁同步。
  */
@@ -154,14 +230,31 @@ export function startWatchDaemon(
   const push = options.push ?? effectiveConfig.watch.push ?? true;
   const agents = options.agents;
   const onEvent = options.onEvent;
+  const resolvedLogFile =
+    typeof options.logFile === 'string' && options.logFile.trim()
+      ? path.resolve(expandHome(options.logFile.trim()))
+      : null;
+  const maxLogBytes =
+    typeof options.maxLogBytes === 'number' &&
+    Number.isFinite(options.maxLogBytes) &&
+    options.maxLogBytes > 0
+      ? Math.floor(options.maxLogBytes)
+      : DEFAULT_MAX_LOG_BYTES;
 
   const emit = (payload: Omit<WatchDaemonEvent, 'timestamp'>): void => {
+    const fullEvent: WatchDaemonEvent = {
+      ...payload,
+      timestamp: new Date().toISOString(),
+    };
+    if (resolvedLogFile) {
+      const line = formatWatchLogLine(fullEvent, { debounceMs, maxWaitMs, push });
+      if (line) {
+        appendRotatingUtf8Log(resolvedLogFile, line, maxLogBytes);
+      }
+    }
     if (!onEvent) return;
     try {
-      onEvent({
-        ...payload,
-        timestamp: new Date().toISOString(),
-      });
+      onEvent(fullEvent);
     } catch {
       // 防止调用方日志回调异常中断守护进程
     }

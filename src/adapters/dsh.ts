@@ -10,7 +10,9 @@
  *    以及根目录 `session_projcache/sessions/<id>.json` 两种历史/新版布局；
  * 2. 解压多帧 Zstd 时启用 `{ allowTruncatedTail: true, onWarning }`，
  *    当 DSH 正在实时追加写入尾部帧时仍可安全挽救前面全部完整帧；
- * 3. 支持 `sourceCache` 增量指纹跳过与 `compareSessionFreshness` 去重。
+ * 3. 支持 `sourceCache` 增量指纹跳过与 `compareSessionFreshness` 去重；
+ * 4. 同步期彻底过滤思考过程（`reasoning`/`thinking` 块、`<think>` 标签、工具调用前中间旁白、
+ *    系统注入 `user/message` 以及中断导致的空白 tool-only 占位轮次）。
  */
 
 import fs from 'node:fs';
@@ -21,6 +23,12 @@ import type {
   AgentConfigEntry,
   SessionTurnInput,
 } from '../types.ts';
+import {
+  DSH_THINKING_BLOCK_TYPES,
+  cleanDshTurns,
+  isDshSyntheticUserText,
+  stripThinkingTags,
+} from '../utils/dsh-clean.ts';
 import { decompressZstdMultiFrameText } from '../utils/zstd.ts';
 import {
   buildFileFingerprint,
@@ -106,6 +114,8 @@ function readCachedDshTitle(dshDir: string, sessionId: string, dirName: string):
 function shouldSkipDshEvent(type: unknown): boolean {
   if (typeof type !== 'string' || !type) return true;
   if (type.endsWith('/chunk') || type.endsWith('-chunks')) return true;
+  const lower = type.toLowerCase();
+  if (lower.includes('reasoning') || lower.includes('thinking')) return true;
   if (type === 'tool/result') return true;
   if (type.startsWith('request/') || type.startsWith('agent/inbox/')) return true;
   return false;
@@ -117,7 +127,7 @@ function extractDshAssistantContent(message: unknown): { text: string; tools: st
   }
   const content = (message as Record<string, unknown>).content;
   if (typeof content === 'string') {
-    return { text: content.trim(), tools: [] };
+    return { text: stripThinkingTags(content), tools: [] };
   }
   if (!Array.isArray(content)) {
     return { text: '', tools: [] };
@@ -127,9 +137,12 @@ function extractDshAssistantContent(message: unknown): { text: string; tools: st
   for (const block of content) {
     if (!block || typeof block !== 'object') continue;
     const b = block as Record<string, unknown>;
-    if (b.type === 'reasoning') continue;
-    if (b.type === 'text' && typeof b.text === 'string' && b.text.trim()) {
-      texts.push(b.text.trim());
+    if (typeof b.type === 'string' && DSH_THINKING_BLOCK_TYPES.has(b.type.toLowerCase())) {
+      continue;
+    }
+    if (b.type === 'text' && typeof b.text === 'string') {
+      const cleaned = stripThinkingTags(b.text);
+      if (cleaned) texts.push(cleaned);
     } else if (b.type === 'tool-call') {
       const toolName = b.name ?? b.toolName;
       if (toolName) tools.push(String(toolName));
@@ -172,17 +185,10 @@ function parseDshSessionDir({
   let pendingTools: string[] = [];
   let pendingToolTs = '';
 
-  const flushPendingTools = (): void => {
-    if (pendingTools.length > 0) {
-      turns.push({
-        role: 'assistant',
-        timestamp: pendingToolTs,
-        text: '',
-        tools: pendingTools,
-      });
-      pendingTools = [];
-      pendingToolTs = '';
-    }
+  // 中断轮次或不带最终 text 回复的工具调用步骤直接清零暂存工具，绝不泄漏到下一轮或产出空白卡片
+  const resetPendingTools = (): void => {
+    pendingTools = [];
+    pendingToolTs = '';
   };
 
   for (const ev of events) {
@@ -208,6 +214,11 @@ function parseDshSessionDir({
       continue;
     }
 
+    if (type === 'turn/start' || type === 'turn/end') {
+      resetPendingTools();
+      continue;
+    }
+
     const data =
       ev.data && typeof ev.data === 'object' ? (ev.data as Record<string, unknown>) : undefined;
 
@@ -226,16 +237,27 @@ function parseDshSessionDir({
     }
 
     if (type === 'user/message') {
-      flushPendingTools();
-      const userText = extractTextBlocks(data?.content, ['text']).trim();
-      if (userText) {
-        turns.push({
-          role: 'user',
-          timestamp: evTs,
-          text: userText,
-          tools: [],
-        });
+      const source =
+        data?.source && typeof data.source === 'object'
+          ? (data.source as Record<string, unknown>)
+          : undefined;
+      // 结构化 source.kind 明确区分真实用户输入 (`user`) 与系统上下文/审批/子代理注入
+      if (source && typeof source.kind === 'string' && source.kind !== 'user') {
+        continue;
       }
+
+      const userText = stripThinkingTags(extractTextBlocks(data?.content, ['text']));
+      if (!userText || isDshSyntheticUserText(userText)) {
+        continue;
+      }
+
+      resetPendingTools();
+      turns.push({
+        role: 'user',
+        timestamp: evTs,
+        text: userText,
+        tools: [],
+      });
       continue;
     }
 
@@ -246,25 +268,25 @@ function parseDshSessionDir({
       }
       const { text, tools } = extractDshAssistantContent(msg);
       if (tools.length > 0) {
+        // 含 tool-call 的中间步骤仅累积工具名并丢弃思考/过程旁白，等待最终纯文本回复一并呈现
         pendingTools.push(...tools);
         if (!pendingToolTs && evTs) pendingToolTs = evTs;
+        continue;
       }
       if (text) {
         turns.push({
           role: 'assistant',
           timestamp: evTs || pendingToolTs,
           text,
-          tools: pendingTools,
+          tools: [...new Set(pendingTools)],
         });
-        pendingTools = [];
-        pendingToolTs = '';
+        resetPendingTools();
       }
     }
   }
 
-  flushPendingTools();
-
-  if (turns.length === 0) {
+  const cleanedTurns = cleanDshTurns(turns);
+  if (cleanedTurns.length === 0) {
     return null;
   }
 
@@ -282,7 +304,7 @@ function parseDshSessionDir({
     project,
     createdAt,
     updatedAt,
-    turns,
+    turns: cleanedTurns,
     model,
     sourcePath: zstdPath,
   });

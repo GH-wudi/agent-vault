@@ -96,11 +96,18 @@ export function normalizeTimestamp(value: unknown): string {
 }
 
 /**
- * 规范化项目/工作区路径：统一转为正斜杠 `/` 并移除末尾多余斜杠（保留 `/` 与 `C:/` 根目录）。
+ * 规范化项目/工作区路径：
+ * - 统一转为正斜杠 `/`；
+ * - 将 Windows 盘符小写字母规范为大写（例如 `d:/Code/foo` -> `D:/Code/foo`、`d:` -> `D:`），
+ *   避免 Antigravity（常见 `d:\...`）与 DSH/Codex/Claude（常见 `D:\...`）被拆分成两个重复项目分组；
+ * - 移除末尾多余斜杠（保留 `/` 与 `C:/` 根目录）。
  */
 export function normalizeProjectPath(p: string | null | undefined): string {
   if (!p || typeof p !== 'string') return '';
   let out = p.trim().replace(/\\/g, '/');
+  if (/^[a-z]:(?:\/|$)/.test(out)) {
+    out = `${out[0]!.toUpperCase()}${out.slice(1)}`;
+  }
   if (out.length > 1 && !/^[A-Za-z]:\/$/.test(out)) {
     out = out.replace(/\/+$/, '');
   }
